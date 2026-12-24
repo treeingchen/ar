@@ -174,6 +174,7 @@ const HIT_PAD = .06;      // 命中範圍再往外放寬（× 對手肩寬）
 const SKILL = {
   blueHold: 300, openHold: 100, mergeTime: 500, lost: 1200,    // 各階段要維持多久、手離開畫面多久就取消 (ms)
   curl: .76, open: .82,   // 手指伸直程度（1＝全直）：低於 curl 算收指，高於 open 算張開
+  delay: 350,             // 張開手到紫球飛出的蓄力時間 (ms)
   push: 1.3,              // 收指後手變大這麼多倍，算往前推出
   scale: .22,             // 指尖距離的換算比例；閾值在設定面板調整
 };
@@ -362,7 +363,7 @@ function readHand(res, t) {
   vision.own = { t, p: best.p, f };
   skillStep(best.p, best.world, f, t);
   if (settings.aimMode === 'card') return;            // 圖卡模式：手只用來集氣，瞄準與扳機都看圖卡
-  if (skill.state !== 'COILED') updateAim(aimPoint(best.p, best.world, (f.one || f.two || skillBusy() ? 'one' : f.four ? 'four' : g.shape) === 'one' ? 'pistol' : 'shotgun', t), t);
+  if (!['COILED', 'RELEASE'].includes(skill.state)) updateAim(aimPoint(best.p, best.world, (f.one || f.two || skillBusy() ? 'one' : f.four ? 'four' : g.shape) === 'one' ? 'pistol' : 'shotgun', t), t);
   gestureStep(f, t);
 }
 // 手指方向 → 畫面上的瞄準點。
@@ -667,7 +668,7 @@ function endZero() {
 }
 
 /* ───────────────────────── 5c. Skill（虛式・茈） ─────────────────────────
-   IDLE → BLUE（單指）→ RED_AND_BLUE（兩指張開）→ MERGING（併攏）→ PURPLE_CHARGED → COILED（收指）→ 張開或前推就發射
+   IDLE → BLUE（單指）→ RED_AND_BLUE（兩指張開）→ MERGING（併攏）→ PURPLE_CHARGED → COILED（收指）→ 張開或前推 → RELEASE（短暫蓄力）→ 發射
    dist：兩指尖的距離。用公制座標除以手掌長再乘 SKILL.scale，換算成「手占畫面約兩成時」的
    正規化距離，所以手離鏡頭遠近、手指朝前都不影響閾值。 */
 const skill = { state: 'IDLE', at: 0, gap: 0, seen: -1e9, firedAt: -1e9, lock: false, aim: null, held: {}, pts: null, view: null, coilSize: 0, lift: { x: 0, y: 0 } };
@@ -678,7 +679,7 @@ function setSkill(state, t = now()) {
   if (state === skill.state) return;
   skill.state = state; skill.at = t; skill.held = {};
   if (state === 'IDLE') skill.pts = skill.view = skill.aim = null;
-  else sound({ BLUE: 'blue', RED_AND_BLUE: 'red', MERGING: 'merge', PURPLE_CHARGED: 'charged', COILED: 'coil' }[state]);
+  else sound({ BLUE: 'blue', RED_AND_BLUE: 'red', MERGING: 'merge', PURPLE_CHARGED: 'charged', COILED: 'coil', RELEASE: 'release' }[state]);
   hum(state);
 }
 function resetSkill() { setSkill('IDLE'); skill.firedAt = -1e9; skill.lock = false; }
@@ -718,7 +719,7 @@ function skillStep(p, w, f, t) {
       break;
     case 'COILED':
       skill.coilSize = Math.min(skill.coilSize, size);
-      if (Math.min(i, m) > K.open || size > skill.coilSize * K.push) return firePurple();
+      if (Math.min(i, m) > K.open || size > skill.coilSize * K.push) to('RELEASE');
   }
   if (skill.state === 'IDLE') return;
   // 光球位置：指尖再往外一點；收指後留在手掌上方
@@ -726,14 +727,15 @@ function skillStep(p, w, f, t) {
   const a = out(8, 5, .2), b = out(12, 9, .2);
   let c = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
   if (skill.state === 'PURPLE_CHARGED' && pair) skill.lift = { x: (c.x - root.x) * 1.15, y: (c.y - root.y) * 1.15 };
-  if (skill.state === 'PURPLE_CHARGED' || skill.state === 'COILED') c = { x: root.x + skill.lift.x, y: root.y + skill.lift.y };
+  if (skill.state === 'PURPLE_CHARGED' || skill.state === 'COILED' || skill.state === 'RELEASE') c = { x: root.x + skill.lift.x, y: root.y + skill.lift.y };
   skill.pts = { ax: a.x, ay: a.y, bx: b.x, by: b.y, cx: c.x, cy: c.y, size };
   // 收指會帶動手指方向，所以瞄準點在集氣完成時持續更新、收指後鎖定；圖卡模式則用圖卡
-  if (settings.aimMode === 'card' || pair && !skill.held.curl) skill.aim = aimNow();
+  if (skill.state !== 'RELEASE' && (settings.aimMode === 'card' || pair && !skill.held.curl)) skill.aim = aimNow();
 }
 function glideSkill(t) {       // 兩次辨識之間平滑移動；手離開畫面太久就取消
   if (skill.state === 'IDLE') return;
-  if (!skillOn() || t - skill.seen > (skill.state === 'BLUE' ? 450 : SKILL.lost)) return setSkill('IDLE');
+  if (skillOn() && skill.state === 'RELEASE') { if (t - skill.at >= SKILL.delay) return firePurple(); }     // 已經放手，手離開畫面也照樣發射
+  else if (!skillOn() || t - skill.seen > (skill.state === 'BLUE' ? 450 : SKILL.lost)) return setSkill('IDLE');
   if (!skill.pts) return;
   const v = skill.view ??= { ...skill.pts, t }, m = 1 - Math.exp(-(t - v.t) / AIM.glide);
   for (const k in skill.pts) v[k] += (skill.pts[k] - v[k]) * m; v.t = t;
@@ -1167,7 +1169,7 @@ function beam(a, b, u, side, on, cone) {
 function aimMarker(map, u, t, foe, VH, side) {
   const w = WEAPONS[game.weapon], aim = aimNow();
   if (skillBusy()) {                             // 集氣中：只顯示紫球會打中的範圍
-    if (['PURPLE_CHARGED', 'COILED'].includes(skill.state)) {
+    if (['PURPLE_CHARGED', 'COILED', 'RELEASE'].includes(skill.state)) {
       const q = skill.aim || { x: (video.videoWidth || 1280) / 2, y: VH / 2 }, p = map(q), r = WEAPONS.purple.tolerance * VH * map.s, col = hitTest(foe, q, WEAPONS.purple.tolerance * VH) ? C.foe : C.purple;
       stroke(u * .4, col, () => { for (let i = 0; i < 4; i++) { const a = t / 700 + i * Math.PI / 2; ctx.moveTo(p.x + Math.cos(a) * r, p.y + Math.sin(a) * r); ctx.arc(p.x, p.y, r, a, a + 1); } });
       dot(p.x, p.y, u * .6, col);
@@ -1273,8 +1275,8 @@ function drawSkill(map, u, side, t, x, y, w, h) {
     glow('purple', m.x, m.y, S * 1.1 * k * k); motes(m.x, m.y, S * .5, 26, t * 1.4, ['#5fa8ff', '#ff5a5a', '#d58cff']);
     for (let i = 0; i < 3; i++) { const q = rnd(f + i) * 6.283; bolt(m.x, m.y, m.x + Math.cos(q) * S * .8, m.y + Math.sin(q) * S * .8, S * .2, f + i * 11, S * .012, i % 2 ? '#ff6a6a' : '#5fa8ff'); }
   } else {
-    const coil = st === 'COILED', shake = coil ? S * .035 : S * .012, X = c.x + (rnd(f) - .5) * shake, Y = c.y + (rnd(f + 5) - .5) * shake;
-    const r = S * .46 * (coil ? .78 : 1) * (1 + Math.sin(t / 60) * .05), burst = coil ? 1 : clamp(age / 420, 0, 1);
+    const wind = st === 'RELEASE' ? clamp(age / SKILL.delay, 0, 1) : 0, coil = st === 'COILED' || wind > 0, shake = coil ? S * (.035 + wind * .09) : S * .012, X = c.x + (rnd(f) - .5) * shake, Y = c.y + (rnd(f + 5) - .5) * shake;
+    const r = S * .46 * (coil ? .78 : 1) * (wind < .75 ? 1 - wind * .6 : .55 + (wind - .75) * 2.6) * (1 + Math.sin(t / 60) * .05), burst = coil ? 1 : clamp(age / 420, 0, 1);
     halo('purple', X, Y, r * 3.4); halo('purple', X, Y, r * 2);
     for (let i = 0; i < 14; i++) {                            // 旋轉的細長光芒
       const q = i / 14 * 6.283 + t / 1500, L = r * (2.1 + 1.3 * rnd(i + Math.floor(t / 110))), n = r * .07;
@@ -1355,7 +1357,7 @@ function hud(cx, cy, u, t, w, h, side) {
   }
   // 左上：提示框
   const msg = { idle: '', loading: 'AI 模型載入中（約 20 MB）…', error: 'AI 模型載入失敗，請檢查網路後重新整理' }[vision.status]
-    ?? (game.notice || (game.phase === 'playing' && !foeNow() ? '畫面中找不到對手' : game.phase === 'playing' && !aimNow() ? (settings.aimMode === 'card' ? (card.detector ? '讓槍上的圖卡進入畫面' : '圖卡辨識元件載入中…') : '把手伸到鏡頭前，用手指瞄準') : ''));
+    ?? (game.notice || (game.phase === 'playing' && !foeNow() ? '畫面中找不到對手' : game.phase === 'playing' && !aimNow() && !skillBusy() ? (settings.aimMode === 'card' ? (card.detector ? '讓槍上的圖卡進入畫面' : '圖卡辨識元件載入中…') : '把手伸到鏡頭前，用手指瞄準') : ''));
   if (msg) helpBox(msg, L, T, u, X - u * 2);
   // 下方：任務字幕
   if (game.phase === 'playing' && t - game.phaseAt > 700 && t - game.phaseAt < 5000) segments([['解決 ', C.ink], ['對手', C.foe], ['。', C.ink]], side ? cx + u * 12 : cx, B - u * 2.2, u * 4.4);
@@ -1478,6 +1480,7 @@ function sound(kind) {
      merge() { tone(220, 1500, .22, .5, 'sawtooth'); tone(330, 2250, .14, .5, 'triangle'); crack(3000, .25, .45, t); },
      charged() { tone(90, 45, .9, .6); [880, 1320, 1760].forEach((f, i) => tone(f, f * 1.01, .14, .7, 'sine', t + i * .04)); },
      coil() { tone(1200, 180, .25, .22, 'sawtooth'); },
+     release() { tone(160, 1900, .3, .35, 'sawtooth'); crack(3600, .3, .33, t); },      // 蓄力急升
      purple() { tone(1800, 60, .5, .22, 'sawtooth'); crack(800, 1, .5, t + .15); noise(500, 1, .6); tone(95, 24, 1, 1.3, 'sine', t + .15); tone(300, 40, .45, .8, 'square', t + .15); crack(2400, .4, .55, t + .3); },   // 尖嘯飛出＋爆炸餘震
      purpleHurt() { noise(420, 1, .6); tone(120, 26, 1, .9); tone(700, 80, .35, .5, 'sawtooth'); },
      impact() { noise(2600, .22, .12); tone(2400, 700, .07, .16, 'triangle', t + .04); },
@@ -1492,7 +1495,7 @@ function sound(kind) {
 // 集氣時持續的低頻嗡鳴，階段越後面越高越響
 let humNode = null;
 function hum(state) {
-  const level = { BLUE: [70, .06], RED_AND_BLUE: [95, .1], MERGING: [150, .15], PURPLE_CHARGED: [120, .17], COILED: [210, .2] }[state];
+  const level = { BLUE: [70, .06], RED_AND_BLUE: [95, .1], MERGING: [150, .15], PURPLE_CHARGED: [120, .17], COILED: [210, .2], RELEASE: [420, .24] }[state];
   if (!ac || (!humNode && (!level || !settings.sound))) return;
   const t = ac.currentTime;
   if (!humNode) {
@@ -1611,7 +1614,7 @@ function loop() {
 }
 if (/^\d{4}$/.test(params.get('room') || '')) $('room').value = params.get('room');
 setMode(); loop();
-window.__duel = { skill, skillStep, readHand, firePurple, GESTURE, WEAPONS, card, readCard, solvePose, cardAim, startZero, game, vision, net, g, settings, fx, handFeatures, gestureStep, fire, aimPoint, updateAim, glideAim, aimState, ray, holes, holeAt, gyroNow };   // 主控台除錯用
+window.__duel = { skill, skillStep, glideSkill, readHand, firePurple, GESTURE, WEAPONS, card, readCard, solvePose, cardAim, startZero, game, vision, net, g, settings, fx, handFeatures, gestureStep, fire, aimPoint, updateAim, glideAim, aimState, ray, holes, holeAt, gyroNow };   // 主控台除錯用
 </script>
 </body>
 </html>
