@@ -7,7 +7,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="theme-color" content="#10151a">
+<meta name="theme-color" content="#0b0d10">
 <link rel="icon" href="data:,">
 <!--
   程式架構（全部在本檔案內，依序往下）
@@ -26,8 +26,12 @@
   網址參數：?room=1234 直接帶入房號　?cpu=1 強制 CPU 推論
             ?peer=192.168.1.5:9000 改用自架的 PeerServer
 -->
+<!-- 字型以非阻塞方式載入，載不到時退回系統粗黑體 -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/noto-sans-tc@5.3.2/900.css" media="print" onload="this.media='all'">
 <style>
-  :root{--bg:#10151a;--panel:#1a2229;--line:#33404a;--ink:#f1efe8;--dim:#a3b0b8;--hot:#ff7a2f;--foe:#ff4d4d;--me:#5fd38d}
+  @font-face{font-family:Anton;font-weight:100 900;font-display:swap;src:url(https://cdn.jsdelivr.net/npm/@fontsource/anton@5.3.1/files/anton-latin-400-normal.woff2) format('woff2')}
+  :root{--bg:#0b0d10;--panel:#000000b8;--line:#ffffff2e;--ink:#fff;--dim:#c4c9cc;--hot:#f0c850;
+    --head:Anton,"Noto Sans TC","PingFang TC","Microsoft JhengHei",Impact,sans-serif}
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;
     font:16px/1.5 system-ui,-apple-system,"PingFang TC","Noto Sans TC","Microsoft JhengHei",sans-serif;
@@ -36,39 +40,49 @@
   video{position:fixed;width:2px;height:2px;opacity:.01;pointer-events:none}
   #view{position:fixed;inset:0;width:100%;height:100%;touch-action:none;display:block}
   button,input,select{font:inherit;color:inherit}
-  button{border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:11px 16px;min-height:44px;cursor:pointer}
-  button:active{background:#26313a}
-  button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
-  button.primary{background:var(--hot);border-color:var(--hot);color:#1c0d03;font-weight:700}
+  button{border:0;background:var(--panel);border-radius:0;padding:11px 16px;min-height:44px;cursor:pointer;font-weight:700}
+  button:hover{background:#2b2f33d9}
+  button.primary,button:active{background:#fff;color:#000}
+  button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
   button:disabled{opacity:.5}
 
   #lobby{position:fixed;inset:0;background:var(--bg);overflow:auto;display:flex;
-    padding:max(20px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
-  .sheet{margin:auto;width:100%;max-width:720px;display:grid;gap:24px}
-  @media (min-width:640px){.sheet{grid-template-columns:1fr 1fr;gap:36px;align-items:center}}
-  h1{font-size:34px;line-height:1.15;margin:0 0 8px;font-weight:800}
-  .sheet p{margin:0;color:var(--dim)}
-  .moves{list-style:none;margin:18px 0 0;padding:0;display:grid;gap:8px;font-size:15px}
-  .moves li{display:grid;grid-template-columns:32px 1fr;align-items:baseline}
-  .acts{display:grid;gap:12px}
-  .join{display:grid;grid-template-columns:1fr auto;gap:8px}
-  .join input{width:100%;min-width:0;background:#0b0f13;border:1px solid var(--line);border-radius:8px;padding:10px 14px;font-size:20px;letter-spacing:.2em;font-variant-numeric:tabular-nums}
-  .join input::placeholder{letter-spacing:0;font-size:16px;color:#7d8b94}
+    padding:max(16px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(16px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
+  #art{position:fixed;inset:0;width:100%;height:100%}
+  .sheet{position:relative;margin:auto 0 0;width:100%;display:grid;gap:14px}
+  h1{font:900 clamp(56px,15vmin,104px)/.92 var(--head);margin:0;color:#fff;-webkit-text-stroke:.16em #000;paint-order:stroke fill;transform:rotate(-3deg);transform-origin:0 100%}
+  h1 span{display:block}
+  h1 span+span{color:var(--hot);margin-left:.35em}
+  .menu{background:#000000c4;padding:14px;display:grid;gap:10px}
+  .menu p{margin:0;font-size:15px}
+  .menu em{font-style:normal;color:#ff6058;font-weight:700}
+  .moves{list-style:none;margin:0;padding:0;display:grid;gap:2px;font-size:14px;color:var(--dim)}
+  .moves li{display:grid;grid-template-columns:28px 1fr;align-items:baseline}
+  .acts{display:grid;gap:4px}
+  .acts button{text-align:left;font-size:17px}
+  .join{display:grid;grid-template-columns:1fr auto;gap:4px}
+  .join input{width:100%;min-width:0;background:#ffffff1f;border:0;border-radius:0;padding:10px 16px;font-size:20px;letter-spacing:.2em;font-variant-numeric:tabular-nums}
+  .join input::placeholder{letter-spacing:0;font-size:16px;color:#d2d6d8}
+  @media (min-width:640px){
+    .sheet{grid-template-columns:1fr minmax(300px,40%);align-items:end;margin:auto 0}
+    h1{align-self:end}
+  }
   #err{color:#ffb4a8;font-size:15px;white-space:pre-line}
+  #err:empty{display:none}
 
   #bar{position:fixed;top:max(6px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);display:flex;gap:6px;opacity:.75;transition:opacity .4s}
   #bar.quiet{opacity:.22}
-  #bar button{white-space:nowrap;padding:6px 12px;font-size:14px;background:#10151acc}
-  .panel{position:fixed;background:#141b21f2;border:1px solid var(--line);border-radius:12px;padding:18px}
+  #bar button{white-space:nowrap;padding:6px 12px;font-size:14px}
+  .panel{position:fixed;background:#000000d9;padding:18px}
   #wait{left:50%;bottom:max(16px,env(safe-area-inset-bottom));transform:translateX(-50%);text-align:center;width:min(340px,calc(100% - 32px))}
-  #wait b{display:block;font-size:44px;line-height:1.2;letter-spacing:.12em;font-variant-numeric:tabular-nums}
+  #wait b{display:block;font:400 54px/1.2 var(--head);letter-spacing:.08em;color:var(--hot)}
   #wait p{margin:0 0 12px;color:var(--dim);font-size:14px}
   #settings{right:12px;top:12px;bottom:12px;width:min(320px,calc(100% - 24px));overflow:auto;display:grid;gap:14px;align-content:start}
   #settings label{display:grid;gap:4px;font-size:14px;color:var(--dim)}
   #settings label.row{grid-template-columns:auto 1fr;align-items:center;gap:10px;color:var(--ink)}
   #settings input[type=range]{width:100%;accent-color:var(--hot);height:28px}
   #settings input[type=checkbox]{width:22px;height:22px;accent-color:var(--hot)}
-  #settings select{background:#0b0f13;border:1px solid var(--line);border-radius:8px;padding:9px;width:100%}
+  #settings select{background:#22262a;border:0;border-radius:0;padding:9px;width:100%}
   #rotate{left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;pointer-events:none;width:max-content;max-width:85%}
 </style>
 </head>
@@ -99,21 +113,52 @@
   <button id="bHurt">測試受擊（單人練習）</button>
 </div>
 
-<div id="lobby"><div class="sheet">
-  <div>
-    <h1>AR 對決</h1>
-    <p>用手比槍，把準心對準對手，先把對方血量打到 0 就贏。</p>
+<div id="lobby">
+<svg id="art" viewBox="0 0 1200 700" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+  <defs>
+    <linearGradient id="sun" x2="0" y2="1"><stop offset="0" stop-color="#5b2a86"/><stop offset=".45" stop-color="#f0567a"/><stop offset=".75" stop-color="#ffb14a"/></linearGradient>
+    <linearGradient id="nite" x2="0" y2="1"><stop offset="0" stop-color="#101437"/><stop offset=".6" stop-color="#5a2b7c"/><stop offset="1" stop-color="#e2557f"/></linearGradient>
+    <clipPath id="p1"><path d="M0 0H400L330 700H0Z"/></clipPath><clipPath id="p2"><path d="M412 0H838L768 700H342Z"/></clipPath><clipPath id="p3"><path d="M850 0H1200V700H780Z"/></clipPath>
+  </defs>
+  <rect width="1200" height="700" fill="#000"/>
+  <g clip-path="url(#p1)"><rect width="420" height="700" fill="url(#sun)"/><circle cx="205" cy="430" r="105" fill="#ffe28a"/>
+    <path d="M0 505H420V700H0Z" fill="#b8326b"/><path d="M110 520H300V529H110ZM140 545H272V553H140ZM160 570H250V577H160Z" fill="#ffcf70"/><path d="M0 610Q190 560 420 625V700H0Z" fill="#1d0f2c"/>
+    <g transform="translate(70 640) scale(1.35)" fill="#1d0f2c"><path d="M-7 0Q-2-150 14-300L26-298Q12-150 13 0Z"/><path transform="translate(20 -298) rotate(-168)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(-140)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(-105)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(-70)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(-35)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(-8)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(18)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/></g><g transform="translate(300 650) scale(0.95)" fill="#2a1238"><path d="M-7 0Q-2-150 14-300L26-298Q12-150 13 0Z"/><path transform="translate(20 -298) rotate(-168)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(-140)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(-105)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(-70)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(-35)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(-8)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/><path transform="translate(20 -298) rotate(18)" d="M0 0Q60-42 150 8Q132 6 120 16Q112 4 98 14Q88-2 74 10Q60-6 44 6Q24-6 0 8Z"/></g></g>
+  <g clip-path="url(#p2)"><rect x="340" width="500" height="700" fill="#19a7a0"/>
+    <path d="M590 350L340 0H470ZM590 350L560 0H660ZM590 350L780 0H840V90ZM590 350L840 240V360ZM590 350L340 180V310ZM590 350L340 470V590Z" fill="#2fc4b6"/>
+    <g stroke="#0d0b10" stroke-width="7" stroke-linejoin="round">
+      <path d="M400 700Q405 560 520 528L660 528Q775 560 785 700Z" fill="#e8533f"/>
+      <path d="M534 440H646V545L590 612L534 545Z" fill="#c07a4e"/>
+      <path d="M520 528L590 612L545 650L488 541ZM660 528L590 612L635 650L692 541Z" fill="#f26b50"/>
+      <path d="M490 235Q486 385 520 432Q556 484 592 484Q632 484 664 432Q696 385 692 235Q680 150 590 150Q500 150 490 235Z" fill="#dc9563"/>
+      <path d="M482 262Q470 118 590 110Q712 118 700 262L684 236Q676 190 640 186Q560 198 505 186Q496 220 482 262Z" fill="#221820"/>
+      <path d="M484 262H698V300H484Z" fill="#3b3f46"/>
+      <path d="M496 246Q500 236 512 236H668Q680 236 684 246L690 326Q690 342 674 342H624Q610 342 602 328L596 318H584L578 328Q570 342 556 342H506Q490 342 490 326Z" fill="#16181d"/>
+    </g>
+    <path d="M510 252H578L548 326H508ZM612 252H670L674 300L640 326H620Z" fill="#ff8a3c"/><path d="M524 252H546L520 318H509ZM628 252H642L626 300Z" fill="#ffe08a"/>
+    <path d="M646 240Q700 380 650 436Q626 476 592 482Q650 430 650 342H676Z" fill="#a9643c" opacity=".55"/>
+    <path d="M556 420Q596 440 640 404Q632 446 594 448Q568 446 556 420Z" fill="#fff" stroke="#0d0b10" stroke-width="5"/>
+    <path d="M590 344L578 384Q592 394 606 386" fill="none" stroke="#7b4326" stroke-width="6" stroke-linecap="round"/>
+    <g fill="#ffd36b"><path d="M440 620l12 20 23-3-15 18 10 21-22-9-18 15 2-23-20-12 23-5zM716 600l12 20 23-3-15 18 10 21-22-9-18 15 2-23-20-12 23-5zM500 660l9 15 17-2-11 13 7 16-16-7-13 11 1-17-15-9 17-4z"/></g></g>
+  <g clip-path="url(#p3)"><rect x="770" width="430" height="700" fill="url(#nite)"/><circle cx="1090" cy="120" r="46" fill="#ffe9b8"/>
+    <path d="M930 158L800 700H960Z" fill="#fff6c4" opacity=".28"/><rect x="800" y="375" width="53" height="325" fill="#1b1838"/><rect x="833" y="389" width="6" height="9" fill="#ffd36b"/><rect x="807" y="409" width="6" height="9" fill="#ffb347"/><rect x="807" y="429" width="6" height="9" fill="#7fe0e8"/><rect x="820" y="429" width="6" height="9" fill="#ffd36b"/><rect x="807" y="449" width="6" height="9" fill="#ffd36b"/><rect x="820" y="469" width="6" height="9" fill="#ffb347"/><rect x="833" y="469" width="6" height="9" fill="#7fe0e8"/><rect x="833" y="489" width="6" height="9" fill="#7fe0e8"/><rect x="807" y="509" width="6" height="9" fill="#ffb347"/><rect x="833" y="509" width="6" height="9" fill="#ffb347"/><rect x="807" y="529" width="6" height="9" fill="#7fe0e8"/><rect x="833" y="529" width="6" height="9" fill="#ffb347"/><rect x="820" y="569" width="6" height="9" fill="#7fe0e8"/><rect x="833" y="569" width="6" height="9" fill="#ffb347"/><rect x="807" y="589" width="6" height="9" fill="#ffb347"/><rect x="820" y="589" width="6" height="9" fill="#ffd36b"/><rect x="833" y="589" width="6" height="9" fill="#ffb347"/><rect x="820" y="609" width="6" height="9" fill="#7fe0e8"/><rect x="820" y="629" width="6" height="9" fill="#7fe0e8"/><rect x="833" y="629" width="6" height="9" fill="#ffb347"/><rect x="807" y="669" width="6" height="9" fill="#ffb347"/><rect x="833" y="669" width="6" height="9" fill="#7fe0e8"/><rect x="807" y="689" width="6" height="9" fill="#ffb347"/><rect x="820" y="689" width="6" height="9" fill="#ffd36b"/><rect x="850" y="409" width="55" height="291" fill="#1b1838"/><rect x="857" y="423" width="6" height="9" fill="#ffd36b"/><rect x="870" y="423" width="6" height="9" fill="#ffd36b"/><rect x="883" y="423" width="6" height="9" fill="#7fe0e8"/><rect x="857" y="443" width="6" height="9" fill="#ffb347"/><rect x="857" y="463" width="6" height="9" fill="#ffb347"/><rect x="870" y="463" width="6" height="9" fill="#ffd36b"/><rect x="857" y="483" width="6" height="9" fill="#7fe0e8"/><rect x="883" y="483" width="6" height="9" fill="#7fe0e8"/><rect x="857" y="503" width="6" height="9" fill="#ffb347"/><rect x="870" y="503" width="6" height="9" fill="#ffb347"/><rect x="883" y="503" width="6" height="9" fill="#ffd36b"/><rect x="857" y="523" width="6" height="9" fill="#ffd36b"/><rect x="870" y="523" width="6" height="9" fill="#ffb347"/><rect x="883" y="523" width="6" height="9" fill="#ffb347"/><rect x="857" y="563" width="6" height="9" fill="#ffd36b"/><rect x="870" y="563" width="6" height="9" fill="#ffd36b"/><rect x="883" y="563" width="6" height="9" fill="#ffd36b"/><rect x="883" y="603" width="6" height="9" fill="#ffd36b"/><rect x="857" y="623" width="6" height="9" fill="#7fe0e8"/><rect x="870" y="623" width="6" height="9" fill="#ffb347"/><rect x="857" y="643" width="6" height="9" fill="#ffd36b"/><rect x="870" y="643" width="6" height="9" fill="#ffb347"/><rect x="857" y="663" width="6" height="9" fill="#ffb347"/><rect x="870" y="663" width="6" height="9" fill="#ffb347"/><rect x="870" y="683" width="6" height="9" fill="#ffb347"/><rect x="883" y="683" width="6" height="9" fill="#7fe0e8"/><rect x="902" y="412" width="51" height="288" fill="#241d47"/><rect x="922" y="426" width="6" height="9" fill="#ffd36b"/><rect x="909" y="446" width="6" height="9" fill="#ffd36b"/><rect x="935" y="446" width="6" height="9" fill="#7fe0e8"/><rect x="922" y="486" width="6" height="9" fill="#ffd36b"/><rect x="935" y="506" width="6" height="9" fill="#ffb347"/><rect x="922" y="566" width="6" height="9" fill="#ffb347"/><rect x="909" y="586" width="6" height="9" fill="#ffb347"/><rect x="909" y="606" width="6" height="9" fill="#7fe0e8"/><rect x="922" y="606" width="6" height="9" fill="#ffb347"/><rect x="909" y="626" width="6" height="9" fill="#ffd36b"/><rect x="922" y="646" width="6" height="9" fill="#ffb347"/><rect x="935" y="646" width="6" height="9" fill="#ffd36b"/><rect x="909" y="666" width="6" height="9" fill="#ffd36b"/><rect x="922" y="666" width="6" height="9" fill="#ffb347"/><rect x="935" y="666" width="6" height="9" fill="#ffb347"/><rect x="950" y="448" width="50" height="252" fill="#15122c"/><rect x="957" y="502" width="6" height="9" fill="#7fe0e8"/><rect x="983" y="522" width="6" height="9" fill="#ffb347"/><rect x="957" y="542" width="6" height="9" fill="#7fe0e8"/><rect x="983" y="542" width="6" height="9" fill="#ffb347"/><rect x="970" y="562" width="6" height="9" fill="#7fe0e8"/><rect x="957" y="582" width="6" height="9" fill="#ffb347"/><rect x="970" y="582" width="6" height="9" fill="#ffb347"/><rect x="957" y="602" width="6" height="9" fill="#ffd36b"/><rect x="970" y="602" width="6" height="9" fill="#7fe0e8"/><rect x="957" y="622" width="6" height="9" fill="#ffb347"/><rect x="970" y="622" width="6" height="9" fill="#7fe0e8"/><rect x="957" y="642" width="6" height="9" fill="#ffd36b"/><rect x="970" y="662" width="6" height="9" fill="#7fe0e8"/><rect x="983" y="662" width="6" height="9" fill="#ffd36b"/><rect x="957" y="682" width="6" height="9" fill="#ffd36b"/><rect x="970" y="682" width="6" height="9" fill="#ffb347"/><rect x="983" y="682" width="6" height="9" fill="#ffd36b"/><rect x="997" y="528" width="48" height="172" fill="#15122c"/><rect x="1004" y="542" width="6" height="9" fill="#7fe0e8"/><rect x="1017" y="542" width="6" height="9" fill="#7fe0e8"/><rect x="1030" y="562" width="6" height="9" fill="#ffb347"/><rect x="1004" y="582" width="6" height="9" fill="#ffd36b"/><rect x="1030" y="602" width="6" height="9" fill="#ffb347"/><rect x="1004" y="662" width="6" height="9" fill="#ffb347"/><rect x="1030" y="662" width="6" height="9" fill="#7fe0e8"/><rect x="1004" y="682" width="6" height="9" fill="#ffb347"/><rect x="1017" y="682" width="6" height="9" fill="#ffd36b"/><rect x="1042" y="384" width="49" height="316" fill="#241d47"/><rect x="1049" y="398" width="6" height="9" fill="#ffb347"/><rect x="1049" y="418" width="6" height="9" fill="#7fe0e8"/><rect x="1075" y="418" width="6" height="9" fill="#7fe0e8"/><rect x="1049" y="438" width="6" height="9" fill="#ffd36b"/><rect x="1062" y="438" width="6" height="9" fill="#ffd36b"/><rect x="1075" y="458" width="6" height="9" fill="#ffb347"/><rect x="1075" y="478" width="6" height="9" fill="#7fe0e8"/><rect x="1049" y="518" width="6" height="9" fill="#ffd36b"/><rect x="1062" y="518" width="6" height="9" fill="#ffb347"/><rect x="1049" y="558" width="6" height="9" fill="#7fe0e8"/><rect x="1062" y="558" width="6" height="9" fill="#7fe0e8"/><rect x="1075" y="558" width="6" height="9" fill="#ffb347"/><rect x="1062" y="578" width="6" height="9" fill="#ffd36b"/><rect x="1049" y="638" width="6" height="9" fill="#ffb347"/><rect x="1062" y="638" width="6" height="9" fill="#ffd36b"/><rect x="1075" y="638" width="6" height="9" fill="#7fe0e8"/><rect x="1049" y="678" width="6" height="9" fill="#ffb347"/><rect x="1075" y="678" width="6" height="9" fill="#ffd36b"/><rect x="1088" y="353" width="67" height="347" fill="#15122c"/><rect x="1134" y="387" width="6" height="9" fill="#ffd36b"/><rect x="1095" y="407" width="6" height="9" fill="#ffd36b"/><rect x="1121" y="407" width="6" height="9" fill="#7fe0e8"/><rect x="1121" y="427" width="6" height="9" fill="#7fe0e8"/><rect x="1134" y="427" width="6" height="9" fill="#ffd36b"/><rect x="1095" y="447" width="6" height="9" fill="#ffb347"/><rect x="1108" y="447" width="6" height="9" fill="#ffb347"/><rect x="1121" y="447" width="6" height="9" fill="#7fe0e8"/><rect x="1134" y="447" width="6" height="9" fill="#7fe0e8"/><rect x="1134" y="507" width="6" height="9" fill="#ffb347"/><rect x="1108" y="527" width="6" height="9" fill="#ffd36b"/><rect x="1121" y="527" width="6" height="9" fill="#ffb347"/><rect x="1108" y="547" width="6" height="9" fill="#ffb347"/><rect x="1121" y="547" width="6" height="9" fill="#ffb347"/><rect x="1134" y="547" width="6" height="9" fill="#ffd36b"/><rect x="1095" y="567" width="6" height="9" fill="#7fe0e8"/><rect x="1108" y="567" width="6" height="9" fill="#ffd36b"/><rect x="1121" y="567" width="6" height="9" fill="#ffd36b"/><rect x="1108" y="587" width="6" height="9" fill="#7fe0e8"/><rect x="1121" y="587" width="6" height="9" fill="#7fe0e8"/><rect x="1121" y="627" width="6" height="9" fill="#ffd36b"/><rect x="1108" y="647" width="6" height="9" fill="#7fe0e8"/><rect x="1134" y="647" width="6" height="9" fill="#7fe0e8"/><rect x="1108" y="667" width="6" height="9" fill="#7fe0e8"/><rect x="1121" y="667" width="6" height="9" fill="#7fe0e8"/><rect x="1134" y="667" width="6" height="9" fill="#7fe0e8"/><rect x="1121" y="687" width="6" height="9" fill="#ffb347"/><rect x="1152" y="488" width="59" height="212" fill="#1b1838"/><rect x="1198" y="522" width="6" height="9" fill="#ffd36b"/><rect x="1159" y="542" width="6" height="9" fill="#ffd36b"/><rect x="1159" y="562" width="6" height="9" fill="#ffd36b"/><rect x="1185" y="562" width="6" height="9" fill="#7fe0e8"/><rect x="1172" y="582" width="6" height="9" fill="#7fe0e8"/><rect x="1198" y="582" width="6" height="9" fill="#ffd36b"/><rect x="1185" y="602" width="6" height="9" fill="#7fe0e8"/><rect x="1159" y="622" width="6" height="9" fill="#7fe0e8"/><rect x="1172" y="622" width="6" height="9" fill="#ffb347"/><rect x="1185" y="622" width="6" height="9" fill="#7fe0e8"/><rect x="1172" y="642" width="6" height="9" fill="#ffb347"/><rect x="1198" y="642" width="6" height="9" fill="#ffd36b"/><rect x="1159" y="662" width="6" height="9" fill="#ffd36b"/><rect x="1198" y="662" width="6" height="9" fill="#7fe0e8"/><rect x="1159" y="682" width="6" height="9" fill="#ffd36b"/><rect x="1198" y="682" width="6" height="9" fill="#ffd36b"/><rect x="1208" y="307" width="68" height="393" fill="#241d47"/><rect x="1215" y="321" width="6" height="9" fill="#ffb347"/><rect x="1254" y="321" width="6" height="9" fill="#7fe0e8"/><rect x="1215" y="341" width="6" height="9" fill="#ffb347"/><rect x="1241" y="341" width="6" height="9" fill="#ffb347"/><rect x="1254" y="361" width="6" height="9" fill="#ffd36b"/><rect x="1254" y="381" width="6" height="9" fill="#ffd36b"/><rect x="1241" y="401" width="6" height="9" fill="#ffb347"/><rect x="1254" y="401" width="6" height="9" fill="#7fe0e8"/><rect x="1228" y="421" width="6" height="9" fill="#ffd36b"/><rect x="1254" y="421" width="6" height="9" fill="#ffb347"/><rect x="1215" y="441" width="6" height="9" fill="#7fe0e8"/><rect x="1241" y="441" width="6" height="9" fill="#7fe0e8"/><rect x="1254" y="441" width="6" height="9" fill="#ffd36b"/><rect x="1228" y="481" width="6" height="9" fill="#7fe0e8"/><rect x="1241" y="481" width="6" height="9" fill="#ffb347"/><rect x="1254" y="501" width="6" height="9" fill="#ffd36b"/><rect x="1215" y="521" width="6" height="9" fill="#ffd36b"/><rect x="1215" y="541" width="6" height="9" fill="#ffb347"/><rect x="1215" y="561" width="6" height="9" fill="#ffd36b"/><rect x="1241" y="561" width="6" height="9" fill="#7fe0e8"/><rect x="1228" y="581" width="6" height="9" fill="#7fe0e8"/><rect x="1241" y="581" width="6" height="9" fill="#ffd36b"/><rect x="1215" y="601" width="6" height="9" fill="#ffd36b"/><rect x="1228" y="601" width="6" height="9" fill="#ffb347"/><rect x="1241" y="601" width="6" height="9" fill="#7fe0e8"/><rect x="1241" y="621" width="6" height="9" fill="#7fe0e8"/><rect x="1228" y="641" width="6" height="9" fill="#ffb347"/><rect x="1241" y="641" width="6" height="9" fill="#7fe0e8"/><rect x="1254" y="641" width="6" height="9" fill="#ffd36b"/><rect x="1215" y="661" width="6" height="9" fill="#ffb347"/><rect x="1228" y="681" width="6" height="9" fill="#ffb347"/>
+    <g fill="#07070d"><path d="M890 128Q930 104 962 134L1040 126V108L1052 128V142L966 154Q930 172 898 156Q884 144 890 128Z"/><path d="M850 98H1008V104H850ZM926 98H932V122H926ZM900 172H966V177H900Z"/></g></g>
+</svg>
+<div class="sheet">
+  <h1><span>AR</span><span>對決</span></h1>
+  <div class="menu">
+    <p>用手比槍，準心對準<em>對手</em>，先把對方血量打到 0 就贏。</p>
     <ul class="moves">
       <li><span>☝️</span><span>比 1：手槍，傷害 15</span></li>
       <li><span>🖐️</span><span>比 5：霰彈槍，傷害 30，裝填較久</span></li>
       <li><span>💥</span><span>拇指往下扣，或手腕快速上抬：開槍</span></li>
     </ul>
-  </div>
-  <div class="acts">
-    <button id="bHost" class="primary">建立房間</button>
-    <div class="join"><input id="room" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="輸入 4 位數房號" aria-label="房號"><button id="bJoin">加入</button></div>
-    <button id="bSolo">單人練習（不需連線）</button>
-    <div id="err" role="alert"></div>
+    <div class="acts">
+      <button id="bHost" class="primary">建立房間</button>
+      <div class="join"><input id="room" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="輸入 4 位數房號" aria-label="房號"><button id="bJoin">加入</button></div>
+      <button id="bSolo">單人練習（不需連線）</button>
+      <div id="err" role="alert"></div>
+    </div>
   </div>
 </div></div>
 
@@ -122,7 +167,7 @@
 const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
 const MODELS = 'https://storage.googleapis.com/mediapipe-models';
 const PEERJS = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js';
-const MAX_HP = 100;
+const MAX_HP = 100, WIN_BONUS = 10000;    // 金額只是畫面效果，不影響勝負
 // spread / tolerance 是相對於「影像高度」的比例
 const WEAPONS = {
   pistol:  { name: '手槍',   dmg: 15, cooldown: 450,  spread: 0,    tolerance: .012 },
@@ -151,7 +196,7 @@ const game = {
   phase: 'lobby',        // lobby | ready | countdown | playing | over
   round: 0, me: MAX_HP, foe: MAX_HP,
   ready: false, foeReady: false, won: false,
-  phaseAt: 0, weapon: 'pistol', lastShot: -1e9,
+  phaseAt: 0, cash: 0, cashGain: 0, weapon: 'pistol', lastShot: -1e9,
   notice: '', connected: false,
 };
 const fx = { hurt: -1e9, hit: -1e9, hitText: '', shot: null };
@@ -377,6 +422,7 @@ function hitTest(foe, s, tol) {
 // 我打中對手
 function dealDamage(weapon, part) {
   game.foe = Math.max(0, game.foe - WEAPONS[weapon].dmg);
+  game.cashGain = WEAPONS[weapon].dmg * 100; game.cash += game.cashGain;
   if (game.mode !== 'solo') send({ t: 'hit', round: game.round, weapon, part, hp: game.foe });
   if (game.foe === 0 && game.mode !== 'guest') finish(true);   // guest 等房主裁定
 }
@@ -507,13 +553,13 @@ function startRound(round) {
   setPhase('countdown'); sound('switch');
 }
 function finish(iWin) { send({ t: 'over', round: game.round, youWin: !iWin }); endRound(iWin); }
-function endRound(iWin) { if (game.phase === 'over') return; game.won = iWin; setPhase('over'); sound(iWin ? 'win' : 'lose'); }
+function endRound(iWin) { if (game.phase === 'over') return; game.won = iWin; if (iWin) game.cash += WIN_BONUS; setPhase('over'); sound(iWin ? 'win' : 'lose'); }
 
 /* ───────────────────────── 9. Render ───────────────────────── */
 const POSE_LINES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[0,7],[0,8]];
 const HAND_LINES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
-const FONT = 'system-ui,-apple-system,"PingFang TC","Noto Sans TC",sans-serif';
-const C = { hot: '#ff7a2f', foe: '#ff4d4d', me: '#5fd38d', ink: '#f1efe8', dark: 'rgba(12,17,21,.72)' };
+const FONT = 'Anton,"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif';
+const C = { hot: '#f0c850', foe: '#e0322d', me: '#5da55f', ink: '#fff', cash: '#7ecb78', armor: '#5fb0d8', dark: 'rgba(0,0,0,.66)' };
 let btnRects = [];
 
 function render(t) {
@@ -551,7 +597,7 @@ function drawEye(x, y, w, h, side, t) {
   }
   if (foe && game.phase !== 'over') hpBar3D(map(foe.top), clamp(foe.size * s * 1.3, u * 22, u * 46), game.foe, u, side);
   drawShot(map, s, u, side, t);
-  if (game.phase !== 'over') { crosshair(cx, cy, u, s * VH, t, foe, VW, VH); hud(cx, cy, u, t); }
+  if (game.phase !== 'over') { crosshair(cx, cy, u, s * VH, t, foe, VW, VH); hud(cx, cy, u, t, w, h, side); }
   overlay(cx, cy, u, w, h, x, y, t);
   // 受擊紅光
   const hurt = 1 - (t - fx.hurt) / 650;
@@ -569,21 +615,21 @@ function bones(p, lines, map, color, u) {
   ctx.stroke(); ctx.fillStyle = '#fff';
   for (const i of new Set(lines.flat())) if (ok(i)) ctx.fillRect(q[i].x - u * .6, q[i].y - u * .6, u * 1.2, u * 1.2);
 }
-function text(str, x, y, size, color = C.ink, align = 'center', weight = 700) {
+function text(str, x, y, size, color = C.ink, align = 'center', weight = 900) {
   ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
-  ctx.lineWidth = size * .2; ctx.lineJoin = 'round'; ctx.strokeStyle = 'rgba(8,12,15,.75)';
+  ctx.lineWidth = size * .22; ctx.lineJoin = 'round'; ctx.strokeStyle = '#000';
   ctx.strokeText(str, x, y); ctx.fillStyle = color; ctx.fillText(str, x, y);
 }
 function hpBar3D(p, w, hp, u, side) {
-  const h = u * 4.2, d = u * 1.6, x = p.x - w / 2 - side * u * .5, y = Math.max(p.y - h - u * 3, u * 11), k = hp / MAX_HP;
-  const col = k > .5 ? ['#5fd38d', '#8ff0b5', '#328a57'] : k > .25 ? ['#ffb52f', '#ffd98c', '#a86e0c'] : ['#ff4d4d', '#ff9a94', '#a02222'];
+  const h = u * 3, d = u * 1.3, x = p.x - w / 2 - side * u * .5, y = Math.max(p.y - h - u * 3, u * 11), k = hp / MAX_HP;
+  const col = k > .5 ? ['#5da55f', '#8fd08f', '#2f6a35'] : k > .25 ? ['#ffb52f', '#ffd98c', '#a86e0c'] : ['#e0322d', '#ff8a80', '#8a1613'];
   const box = (bx, bw, [front, top, sideC]) => {
     if (bw <= 0) return;
     ctx.fillStyle = front; ctx.fillRect(bx, y, bw, h);
     ctx.fillStyle = top; quad(bx, y, bx + d, y - d, bx + bw + d, y - d, bx + bw, y);
     ctx.fillStyle = sideC; quad(bx + bw, y, bx + bw + d, y - d, bx + bw + d, y + h - d, bx + bw, y + h);
   };
-  box(x, w, ['#222c34', '#46545f', '#151c21']); box(x, w * k, col);
+  box(x, w, ['#1c1f1c', '#454a45', '#0c0e0c']); box(x, w * k, col);
   text(`HP ${hp}`, x + w / 2, y - d - u * 3.4, u * 5);
 }
 function quad(...a) { ctx.beginPath(); ctx.moveTo(a[0], a[1]); for (let i = 2; i < a.length; i += 2) ctx.lineTo(a[i], a[i + 1]); ctx.fill(); }
@@ -591,7 +637,7 @@ function quad(...a) { ctx.beginPath(); ctx.moveTo(a[0], a[1]); for (let i = 2; i
 function crosshair(cx, cy, u, H, t, foe, VW, VH) {
   const w = WEAPONS[game.weapon], onTarget = hitTest(foe, { x: VW / 2, y: VH / 2 }, w.tolerance * VH);
   ctx.strokeStyle = onTarget ? C.foe : C.ink; ctx.lineWidth = u * .6; ctx.beginPath();
-  const gap = u * 2, len = u * 4;
+  const gap = u * 2, len = u * 3;
   for (const [a, b] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { ctx.moveTo(cx + a * gap, cy + b * gap); ctx.lineTo(cx + a * (gap + len), cy + b * (gap + len)); }
   ctx.stroke(); ctx.fillStyle = ctx.strokeStyle; ctx.fillRect(cx - u * .4, cy - u * .4, u * .8, u * .8);
   if (w.spread) { ctx.globalAlpha = .7; ctx.beginPath(); ctx.arc(cx, cy, w.spread * H, 0, 7); ctx.stroke(); ctx.globalAlpha = 1; }
@@ -601,7 +647,7 @@ function crosshair(cx, cy, u, H, t, foe, VW, VH) {
   if (hk > 0) {
     ctx.globalAlpha = hk; ctx.strokeStyle = C.foe; ctx.lineWidth = u * 1.1; ctx.beginPath();
     for (const [a, b] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) { ctx.moveTo(cx + a * u * 4, cy + b * u * 4); ctx.lineTo(cx + a * u * 8, cy + b * u * 8); }
-    ctx.stroke(); text(fx.hitText, cx, cy - u * (13 + (1 - hk) * 6), u * 6, '#ffd34d'); ctx.globalAlpha = 1;
+    ctx.stroke(); text(fx.hitText, cx, cy - u * (13 + (1 - hk) * 6), u * 6); ctx.globalAlpha = 1;
   }
 }
 function drawShot(map, s, u, side, t) {
@@ -617,50 +663,124 @@ function drawShot(map, s, u, side, t) {
   const m = 1 - (t - f.t) / 700;
   if (m > 0) { ctx.globalAlpha = m; for (const q of f.shots) { const p = map(q); ctx.fillStyle = q.hit ? C.foe : '#dfe6ea'; ctx.beginPath(); ctx.arc(p.x, p.y, u * .9, 0, 7); ctx.fill(); } ctx.globalAlpha = 1; }
 }
-// HUD 收在畫面中央約 75% 範圍，避開 VR 鏡片邊緣
-function hud(cx, cy, u, t) {
-  const y = cy + u * 35, w = u * 56, h = u * 4.5, k = game.me / MAX_HP;
-  ctx.fillStyle = C.dark; ctx.fillRect(cx - w / 2, y, w, h);
-  ctx.fillStyle = k > .3 ? C.me : C.foe; ctx.fillRect(cx - w / 2, y, w * k, h);
-  text(`我 ${game.me}`, cx - w / 2, y - u * 4, u * 5, C.ink, 'left');
-  const wp = WEAPONS[game.weapon];
-  text(`${wp.name} ${wp.dmg}`, cx + w / 2, y - u * 4, u * 5, t - game.lastShot < wp.cooldown ? '#a3b0b8' : C.hot, 'right');
+// HUD：VR 模式收在畫面中央約 80% 範圍避開鏡片邊緣；單眼模式貼近四角
+function hud(cx, cy, u, t, w, h, side) {
+  const X = side ? Math.min(u * 41, w * .43) : w / 2 - u * 5, Y = side ? u * 39 : h / 2 - u * 5;
+  const L = cx - X, R = cx + X, T = cy - Y, B = cy + Y, wp = WEAPONS[game.weapon];
+  // 右上：星級（依已造成的傷害）、武器、金額
+  const stars = Math.ceil((MAX_HP - game.foe) / MAX_HP * 5);
+  for (let i = 0; i < 5; i++) star(R - u * (2.4 + i * 5), T + u * 2.4, u * 2.4, i < stars);
+  const cd = clamp((t - game.lastShot) / wp.cooldown, 0, 1);
+  weaponIcon(game.weapon, R, T + u * 6.5, u * (game.weapon === 'pistol' ? .5 : .55) * (side ? .75 : 1), cd < 1 ? '#8d9296' : C.ink);
+  text(`${wp.name} ${wp.dmg}`, R, T + u * 19.5, u * 3.8, C.ink, 'right');
+  text('$' + game.cash.toLocaleString('en-US'), R, T + u * 25, u * 5, C.cash, 'right');
+  const gain = 1 - (t - fx.hit) / 1400;
+  if (gain > 0 && game.phase === 'playing' && game.cashGain) { ctx.globalAlpha = Math.min(1, gain * 2); text('+$' + game.cashGain.toLocaleString('en-US'), R, T + u * 30.5, u * 4, C.ink, 'right'); ctx.globalAlpha = 1; }
+  // 左下：雷達與血條（準備畫面讓位給按鈕）
+  if (game.phase !== 'ready') side ? radar(L, B - u * 19, u * 23, u * 14, u, t, wp, cd) : radar(L, B - u * 27, u * 34, u * 21, u, t, wp, cd);
+  // 左上：提示框
   const msg = { idle: '', loading: 'AI 模型載入中（約 20 MB）…', error: 'AI 模型載入失敗，請檢查網路後重新整理' }[vision.status]
     ?? (game.notice || (game.phase === 'playing' && !foeNow() ? '畫面中找不到對手' : ''));
-  if (msg) text(msg, cx, cy - u * 30, u * 4.2, '#ffd34d');
+  if (msg) helpBox(msg, L, T, u, X - u * 2);
+  // 下方：任務字幕
+  if (game.phase === 'playing' && t - game.phaseAt > 700 && t - game.phaseAt < 5000) segments([['解決 ', C.ink], ['對手', '#ff6058'], ['。', C.ink]], side ? cx + u * 8 : cx, B - u * 3, u * 5);
   if (settings.bones) {
-    const f = vision.own?.f;
-    const a = `${vision.delegate} 人形${vision.ms.pose.toFixed(0)}ms 手${vision.ms.hand.toFixed(0)}ms` + (game.connected ? ` 延遲${net.rtt}ms` : '');
-    text(a, cx, y + u * 7, u * 3, '#a3b0b8', 'center', 500);
-    if (f) text(`${f.one ? '比1' : f.four ? (g.five ? '比5' : '比4') : '其他'}　拇指 ${f.thumb.toFixed(2)}　仰角 ${f.pitch.toFixed(0)}°`, cx, y + u * 10.5, u * 3, '#5fd3ff', 'center', 500);
+    const f = vision.own?.f, x = R, a = `${vision.delegate} 人形${vision.ms.pose.toFixed(0)}ms 手${vision.ms.hand.toFixed(0)}ms` + (game.connected ? ` 延遲${net.rtt}ms` : '');
+    text(a, x, B - u * 14, u * 2.8, C.ink, 'right');
+    if (f) text(`${f.one ? '比1' : f.four ? (g.five ? '比5' : '比4') : '其他'} 拇指${f.thumb.toFixed(2)} 仰角${f.pitch.toFixed(0)}°`, x, B - u * 10, u * 2.8, C.armor, 'right');
   }
 }
+function segments(parts, cx, y, size) {
+  ctx.font = `900 ${size}px ${FONT}`;
+  const ws = parts.map(p => ctx.measureText(p[0]).width); let x = cx - ws.reduce((a, b) => a + b) / 2;
+  parts.forEach((p, i) => { text(p[0], x, y, size, p[1], 'left'); x += ws[i]; });
+}
+function helpBox(msg, x, y, u, maxW) {
+  const size = u * 3.8, lines = []; let line = '';
+  ctx.font = `900 ${size}px ${FONT}`;
+  for (const ch of msg) { if (line && ctx.measureText(line + ch).width > maxW - u * 4) { lines.push(line); line = ''; } line += ch; }
+  lines.push(line);
+  const w = Math.max(...lines.map(l => ctx.measureText(l).width)) + u * 4;
+  ctx.fillStyle = C.dark; ctx.fillRect(x, y, w, lines.length * size * 1.4 + u * 2.4);
+  ctx.fillStyle = C.ink; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  lines.forEach((l, i) => ctx.fillText(l, x + u * 2, y + u * 1.2 + size * 1.4 * (i + .5)));
+}
+function star(x, y, r, on) {
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, k = i % 2 ? r * .45 : r; ctx.lineTo(x + Math.cos(a) * k, y + Math.sin(a) * k); }
+  ctx.closePath(); ctx.lineJoin = 'round'; ctx.lineWidth = r * .5; ctx.strokeStyle = on ? '#000' : 'rgba(0,0,0,.45)'; ctx.stroke();
+  ctx.fillStyle = on ? '#fff' : 'rgba(255,255,255,.3)'; ctx.fill();
+}
+const ICONS = {     // 原創剪影；右上角為原點，槍口朝左
+  pistol: 'M-34 0H-3L0 3V9H-3L1 22H-11L-13 13H-20Q-23 13-23 9H-34Z',
+  shotgun: 'M-58 2H-20L-14 0L0 5V15L-15 11L-19 17H-25L-24 9H-30V12H-46V8H-58Z',
+};
+for (const k in ICONS) ICONS[k] = new Path2D(ICONS[k]);
+function weaponIcon(kind, x, y, k, color) {
+  ctx.save(); ctx.translate(x - k, y); ctx.scale(k, k); ctx.lineJoin = 'round'; ctx.lineWidth = 3; ctx.strokeStyle = '#000';
+  ctx.stroke(ICONS[kind]); ctx.fillStyle = color; ctx.fill(ICONS[kind]); ctx.restore();
+}
+// 雷達：我在下方中央朝上，紅點是對手。左右取自畫面位置，遠近由肩寬粗估
+function radar(x, y, w, h, u, t, wp, cd) {
+  const px = x + w / 2, py = y + h * .82, foe = vision.foe, W = video.videoWidth || 1280, H = video.videoHeight || 720;
+  ctx.fillStyle = 'rgba(0,0,0,.75)'; ctx.fillRect(x - u * .7, y - u * .7, w + u * 1.4, h + u * 5);
+  ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+  ctx.fillStyle = 'rgba(74,84,78,.85)'; ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = 'rgba(190,198,192,.55)'; ctx.lineWidth = u * .35;
+  for (const r of [.3, .55, .8]) { ctx.beginPath(); ctx.arc(px, py, h * r, 0, 7); ctx.stroke(); }
+  ctx.fillStyle = 'rgba(255,255,255,.16)'; ctx.beginPath(); ctx.moveTo(px, py); ctx.arc(px, py, h * 1.3, -Math.PI / 2 - .55, -Math.PI / 2 + .55); ctx.fill();
+  const age = foe ? t - foe.t : 1e9;
+  if (age < 3000) {
+    const focal = Math.max(W, H) * .77, a = Math.atan((foe.head.x - W / 2) / focal), d = clamp(focal * .42 / foe.size, .8, 8) / 8 * h * .8;
+    ctx.globalAlpha = 1 - age / 3000; dot(px + Math.sin(a) * d, py - Math.cos(a) * d, u * 1.5, C.foe); ctx.globalAlpha = 1;
+  }
+  ctx.fillStyle = '#fff'; ctx.strokeStyle = '#000'; ctx.lineWidth = u * .5;
+  ctx.beginPath(); ctx.moveTo(px, py - u * 2.2); ctx.lineTo(px + u * 1.6, py + u * 1.6); ctx.lineTo(px, py + u * .7); ctx.lineTo(px - u * 1.6, py + u * 1.6); ctx.closePath(); ctx.stroke(); ctx.fill();
+  ctx.restore();
+  const hp = game.me / MAX_HP, bw = w * .62, by = y + h + u * .8, bh = u * 2.6, col = hp > .3 ? C.me : C.foe;
+  ctx.fillStyle = hp > .3 ? '#26402a' : '#4a1614'; ctx.fillRect(x, by, bw, bh); ctx.fillStyle = col; ctx.fillRect(x, by, bw * hp, bh);
+  ctx.fillStyle = '#1f3a48'; ctx.fillRect(x + bw + u * .6, by, w - bw - u * .6, bh); ctx.fillStyle = C.armor; ctx.fillRect(x + bw + u * .6, by, (w - bw - u * .6) * cd, bh);
+  text(`我 ${game.me}`, x, y - u * 4, u * 4.4, C.ink, 'left');
+}
+function dot(x, y, r, c) { ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.lineWidth = r * .5; ctx.strokeStyle = '#000'; ctx.stroke(); ctx.fillStyle = c; ctx.fill(); }
 function button(label, cx, cy, u, progress) {
-  const w = u * 42, h = u * 12, x = cx - w / 2, y = cy - h / 2;
-  ctx.fillStyle = '#7a3511'; ctx.fillRect(x, y, w, h);
-  ctx.fillStyle = C.hot; ctx.fillRect(x, y, progress ? w * progress : w, h);
-  text(label, cx, cy, u * 6); btnRects.push([x, y, w, h]);
+  const w = u * 42, h = u * 11, x = cx - w / 2, y = cy - h / 2;
+  ctx.fillStyle = progress ? '#8b8f92' : '#fff'; ctx.fillRect(x, y, w, h);
+  if (progress) { ctx.fillStyle = C.hot; ctx.fillRect(x, y, w * progress, h); }
+  ctx.font = `900 ${u * 5.6}px ${FONT}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#000'; ctx.fillText(label, cx, cy);
+  btnRects.push([x, y, w, h]);
 }
 function overlay(cx, cy, u, w, h, x, y, t) {
   const p = game.phase, age = t - game.phaseAt;
-  if (p === 'countdown') return text(String(Math.max(1, 3 - Math.floor(age / 1000))), cx, cy - u * 18, u * 22, '#ffd34d');
-  if (p === 'playing' && age < 700) return text('開戰！', cx, cy - u * 18, u * 14, '#ffd34d');
+  if (p === 'countdown') return text(String(Math.max(1, 3 - Math.floor(age / 1000))), cx, cy - u * 18, u * 24, C.hot);
+  if (p === 'playing' && age < 700) return text('開戰！', cx, cy - u * 18, u * 14, C.hot);
   if (p === 'over') {
-    ctx.fillStyle = game.won ? 'rgba(12,40,26,.82)' : 'rgba(48,10,10,.84)'; ctx.fillRect(x, y, w, h);
-    text(game.won ? 'VICTORY' : 'DEFEAT', cx, cy - u * 20, u * 15, game.won ? '#8ff0b5' : '#ff9a94', 'center', 800);
-    text(game.won ? '你贏了' : '你被擊倒了', cx, cy - u * 7, u * 6);
+    // 畫面褪成黑白 → 橫幅大字由大縮小落定
+    ctx.globalCompositeOperation = 'saturation'; ctx.fillStyle = '#808080'; ctx.globalAlpha = clamp(age / 500, 0, 1); ctx.fillRect(x, y, w, h);
+    ctx.globalCompositeOperation = 'source-over'; ctx.fillStyle = game.won ? 'rgba(20,16,0,.35)' : 'rgba(0,0,0,.45)'; ctx.fillRect(x, y, w, h); ctx.globalAlpha = 1;
+    if (age < 160) { ctx.fillStyle = `rgba(255,255,255,${.8 * (1 - age / 160)})`; ctx.fillRect(x, y, w, h); }
+    if (age < 450) return;
+    const k = clamp((age - 450) / 250, 0, 1), zoom = 1 + (1 - k) ** 3 * .7;
+    const gr = ctx.createLinearGradient(x, 0, x + w, 0); gr.addColorStop(0, 'rgba(0,0,0,0)'); gr.addColorStop(.2, 'rgba(0,0,0,.8)'); gr.addColorStop(.8, 'rgba(0,0,0,.8)'); gr.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = gr; ctx.fillRect(x, cy - u * 29, w, u * 30);
+    text(game.won ? 'VICTORY' : 'DEFEAT', cx, cy - u * 17, u * 18 * zoom, game.won ? C.hot : '#c8281f');
+    text(game.won ? `任務完成　獲得 $${WIN_BONUS.toLocaleString('en-US')}` : '你被擊倒了', cx, cy - u * 4.5, u * 5);
   }
   if ((p === 'ready' || p === 'over') && (game.mode === 'solo' || game.connected)) {
-    const by = cy + u * (p === 'over' ? 9 : 19);
+    const by = cy + u * (p === 'over' ? 11 : 24);
     if (game.ready) text(p === 'over' ? '等待對手也按再玩一次…' : '等待對手準備…', cx, by, u * 5);
     else {
       button(p === 'over' ? '再玩一次' : '準備開始', cx, by, u, holdProgress());
-      if (p === 'over') {
-        text('按按鈕，或比 5 維持 1.5 秒', cx, by + u * 11, u * 4, C.ink, 'center', 500);
-        if (game.foeReady && game.mode !== 'solo') text('對手想再玩一次', cx, by + u * 18, u * 4.5, '#ffd34d');
-      } else text('按按鈕，或比 5 維持 1.5 秒', cx, by - u * 9.5, u * 4, C.ink, 'center', 500);
+      text('按按鈕，或比 5 維持 1.5 秒', cx, by + u * 10, u * 3.8);
+      if (p === 'over' && game.foeReady && game.mode !== 'solo') text('對手想再玩一次', cx, by + u * 17, u * 4.5, C.hot);
     }
   }
+}
+// canvas 不會自動觸發網路字型下載，先把畫面用到的字載好
+function loadFonts() {
+  const src = [hud, overlay, radar, fire].join('') + '手槍霰彈找不到房間持續重試中正在連線已經有兩個人了斷等待新';
+  const cjk = [...new Set(src.match(/[\u3000-\u9fff\uff00-\uffef]/g))].join('');
+  document.fonts?.load('900 20px "Noto Sans TC"', cjk).catch(() => {}); document.fonts?.load('20px Anton', '0123456789$').catch(() => {});
 }
 
 /* ───────────────────────── 10. Audio ───────────────────────── */
@@ -686,7 +806,7 @@ function sound(kind) {
      switch() { tone(500, 850, .15, .08, 'square'); },
      join() { tone(440, 440, .2, .12); tone(660, 660, .2, .2, 'sine', t + .12); },
      win() { [523, 659, 784, 1046].forEach((f, i) => tone(f, f, .25, .3, 'triangle', t + i * .13)); },
-     lose() { [392, 330, 262, 196].forEach((f, i) => tone(f, f * .97, .25, .35, 'triangle', t + i * .18)); } })[kind]?.();
+     lose() { noise(500, 1, .6); tone(110, 28, .9, 1.6, 'sawtooth'); tone(73, 36, .6, 2, 'sine', t + .45); } })[kind]?.();
 }
 
 /* ───────────────────────── 11. UI + 主迴圈 ───────────────────────── */
@@ -711,7 +831,7 @@ async function enter(mode) {
   unlockAudio(); goFullscreen();     // 兩者都必須在點擊當下呼叫
   try {
     await startCamera(); loadVision(); keepAwake();
-    game.mode = mode; game.round = 0; game.connected = false; game.notice = '';
+    loadFonts(); game.mode = mode; game.round = 0; game.cash = 0; game.connected = false; game.notice = '';
     if (mode === 'host') { $('err').textContent = '建立房間中…'; await hostRoom(); $('code').textContent = net.code; }
     if (mode === 'guest') { $('err').textContent = '連線中…'; await joinRoom(code); game.notice ||= '正在連線到房間 ' + code; }
     if (mode !== 'solo') net.timer = setInterval(netTick, 1000);
