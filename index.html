@@ -15,7 +15,7 @@
   ├─ 2. State     唯一的遊戲狀態 game + 使用者設定 settings
   ├─ 3. Camera    後置鏡頭、鏡頭切換
   ├─ 4. Vision    MediaPipe Pose + Hand，兩個模型輪流推論
-  ├─ 5. Gesture   手部 21 點 → 比 1 / 比 5 / 扣扳機 / 手腕上抬 / 手指瞄準點
+  ├─ 5. Gesture   手部 21 點 → 比 3 / 比 5 換槍 / 比槍手勢 / 扣扳機 / 手腕上抬 / 手指瞄準點
   │     └ 5b. Card  ArUco 圖卡瞄準：偵測四角 → 立體姿態 → 槍口方向；拇指蓋住格紋＝扣扳機
   ├─ 6. Combat    開火、命中判定（手指瞄準點對 Pose 頭部圓與軀幹多邊形）
   ├─ 7. Net       PeerJS DataConnection；各自管理自己的血量，被打的人扣血並回報
@@ -154,9 +154,9 @@
   <div class="menu">
     <p>用手比槍，手指指向<em>對手</em>，先把對方血量打到 0 就贏。</p>
     <ul class="moves">
-      <li><span>☝️</span><span>比 1：手槍，傷害 15</span></li>
-      <li><span>🖐️</span><span>比 5：霰彈槍，傷害 30，裝填較久</span></li>
-      <li><span>💥</span><span>拇指往下扣，或手腕快速上抬：開槍</span></li>
+      <li><span>3</span><span>比 3：換成手槍，傷害 15</span></li>
+      <li><span>5</span><span>比 5：換成霰彈槍，傷害 30，裝填較久</span></li>
+      <li><span>👉</span><span>比槍瞄準，拇指往下扣或手腕快速上抬：開槍</span></li>
     </ul>
     <div class="acts">
       <button id="bHost" class="primary">建立房間</button>
@@ -178,7 +178,7 @@
 const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
 const MODELS = 'https://storage.googleapis.com/mediapipe-models';
 const PEERJS = ['https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js', 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js'];   // 第二個是備援
-const MAX_HP = 100, WIN_BONUS = 10000;    // 金額只是畫面效果，不影響勝負
+const MAX_HP = 100;
 // spread（散射）/ tolerance（光束半徑，碰到就算打中）是相對於「影像高度」的比例
 const WEAPONS = {
   pistol:  { name: '手槍',   dmg: 15, cooldown: 450,  spread: 0,    tolerance: .028 },
@@ -186,7 +186,7 @@ const WEAPONS = {
 };
 const GESTURE = {
   minHandSize: .20,     // 手的外框對角線需大於畫面高度 20%，藉此排除遠處對手的手
-  switchHold: 200,      // 換槍手勢要維持多久 (ms)
+  switchHold: 200, pistolHold: 300,      // 換槍手勢要維持多久 (ms)
   thumbOpen: .50,       // 拇指開合度（除以手掌長度）高於此值才算「比 5」
   thumbDrop: .15, thumbMax: .62, thumbWindow: 500,  // 扣扳機：500ms 內下降超過 .15，且扣下後低於 .62
   flickDeg: 26, flickWindow: 280,  // 手腕上抬角度 / 時間窗 (ms)
@@ -226,7 +226,7 @@ const game = {
   phase: 'lobby',        // lobby | ready | countdown | playing | over | offline
   round: 0, me: MAX_HP, foe: MAX_HP,
   ready: false, foeReady: false, result: '',      // result: win | lose | draw
-  phaseAt: 0, cash: 0, cashGain: 0, weapon: 'pistol', lastShot: -1e9,
+  phaseAt: 0, weapon: 'pistol', lastShot: -1e9,
   notice: '', connected: false,
 };
 const fx = { hurt: -1e9, hit: -1e9, hitText: '', shot: null };
@@ -333,7 +333,7 @@ const focalPx = () => Math.max(video.videoWidth || 1280, video.videoHeight || 72
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
 /* ───────────────────────── 5. Gesture ───────────────────────── */
-const g = { cand: null, candAt: 0, thumbArmed: true, thumbLow: 1, thumb: [], flickArmed: true, pitch: [], seenAt: 0, trackedFrom: 0,
+const g = { cand: null, candAt: 0, shape: 'one', thumbArmed: true, thumbLow: 1, thumb: [], flickArmed: true, pitch: [], seenAt: 0, trackedFrom: 0,
   gripFrom: 0, gripAt: 0, five: false, holdArmed: false, openFrom: 0, relaxFrom: 0 };
 
 const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
@@ -345,7 +345,9 @@ function handFeatures(w) {
   const pitch = Math.atan2(w[0].y - w[9].y, Math.hypot(w[9].x - w[0].x, w[9].z - w[0].z)) * 180 / Math.PI;
   const one = i > .85 && [m, r, p].every(v => v < .75);
   const four = [i, m, r, p].every(v => v > .76);
-  return { one, four, thumb, pitch, fingers: [i, m, r, p] };
+  // 比 3：食指、中指、無名指伸直，小指收起（拇指不拘）
+  const three = [i, m, r].every(v => v > .82) && p < .72 && Math.min(i, m, r) - p > .15;
+  return { one, three, four: four && !three, thumb, pitch, fingers: [i, m, r, p] };
 }
 function readHand(res, t) {
   const H = video.videoHeight, W = video.videoWidth;
@@ -362,7 +364,7 @@ function readHand(res, t) {
   const f = handFeatures(best.world);
   g.seenAt = t; g.trackedFrom ||= t;
   vision.own = { t, p: best.p, f };
-  updateAim(aimPoint(best.p, best.world, f.one ? 'pistol' : f.four ? 'shotgun' : game.weapon, t), t);
+  updateAim(aimPoint(best.p, best.world, (f.one ? 'one' : f.four ? 'four' : g.shape) === 'one' ? 'pistol' : 'shotgun', t), t);
   gestureStep(f, t);
 }
 // 手指方向 → 畫面上的瞄準點。
@@ -431,15 +433,18 @@ function aimAt(t) {
 }
 function gestureStep(f, t) {
   // 換槍：手勢需穩定維持一小段時間
-  const cand = f.one ? 'pistol' : f.four && f.thumb > GESTURE.thumbOpen ? 'shotgun' : null;
+  const cand = f.three ? 'pistol' : f.four && f.thumb > GESTURE.thumbOpen ? 'shotgun' : null;
   g.five = cand === 'shotgun';
   if (cand !== g.cand) { g.cand = cand; g.candAt = t; }
-  if (cand && cand !== game.weapon && t - g.candAt >= GESTURE.switchHold) {
+  if (cand && cand !== game.weapon && t - g.candAt >= (cand === 'pistol' ? GESTURE.pistolHold : GESTURE.switchHold)) {
     game.weapon = cand; g.thumbArmed = true; g.gripFrom = t; g.pitch.length = 0; sound('switch');   // 清掉換手勢造成的角度跳動
   }
   trackHold(t);
-  // 握槍姿勢：手槍看「1」，霰彈槍只看四指（扣拇指時會變成「4」）
-  const grip = game.weapon === 'pistol' ? f.one : f.four;
+  // 開槍姿勢和選武器分開：兩把槍都能用「比槍」開火；霰彈槍也能張開手掌開火（扣拇指時會變成「4」）
+  const shape = f.one ? 'one' : f.four ? 'four' : null, grip = f.one || (f.four && game.weapon === 'shotgun');
+  if (shape && shape !== g.shape) {          // 手形剛改變：重新計時，避免變換過程被當成扣扳機
+    g.shape = shape; g.gripFrom = 0; g.thumbArmed = true; g.thumb.length = 0; g.pitch.length = 0;
+  }
   if (grip) { g.gripFrom ||= t; g.gripAt = t; } else if (t - g.gripAt > 300) g.gripFrom = 0;
   const steady = g.gripFrom && t - g.gripFrom > 250;
   // 扳機 A：拇指由張開 → 扣下
@@ -459,7 +464,7 @@ function gestureStep(f, t) {
     }
   }
   // 扳機 B：手腕在短時間內快速上抬（只看手掌本身的角度，所以轉頭不會誤觸）
-  if (game.weapon === 'pistol' ? f.four : f.one) g.pitch.length = 0;   // 正在換槍，不算上抬
+  if (f.three || (f.four && game.weapon === 'pistol')) g.pitch.length = 0;   // 正在換槍，不算上抬
   g.pitch.push({ t, v: f.pitch });
   while (t - g.pitch[0].t > GESTURE.flickWindow) g.pitch.shift();
   const rise = f.pitch - Math.min(...g.pitch.map(q => q.v));
@@ -698,7 +703,7 @@ function fire(source, at = aimNow()) {
 }
 function muzzle() {           // 光束與彈道的起點：圖卡上緣，或指尖
   if (settings.aimMode === 'card') return card.pose && now() - card.seen < AIM.memory ? onCard(card.pose, 0, -1.25) : null;
-  return vision.own && now() - vision.own.t < AIM.memory ? vision.own.p[game.weapon === 'pistol' ? 8 : 12] : null;
+  return vision.own && now() - vision.own.t < AIM.memory ? vision.own.p[g.shape === 'one' ? 8 : 12] : null;
 }
 function hitTest(foe, s, tol) {
   if (!foe) return null;
@@ -715,7 +720,6 @@ function hitTest(foe, s, tol) {
 // 我打中對手：連線時只送出 HIT，血條等對手回報 HP_UPDATE 才更新
 function dealDamage(weapon, part) {
   const damage = WEAPONS[weapon].dmg;
-  game.cashGain = damage * 100; game.cash += game.cashGain;
   if (game.mode !== 'solo') return send({ type: 'HIT', damage, weapon, part, round: game.round });
   game.foe = Math.max(0, game.foe - damage);
   if (game.foe === 0) endRound('win');
@@ -900,7 +904,7 @@ function startRound(round) {
 }
 function endRound(result) {
   if (game.phase === 'over') return;
-  game.result = result; if (result === 'win') game.cash += WIN_BONUS;
+  game.result = result;
   setPhase('over'); sound(result === 'win' ? 'win' : 'lose');
 }
 
@@ -908,7 +912,7 @@ function endRound(result) {
 const POSE_LINES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[0,7],[0,8]];
 const HAND_LINES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
 const FONT = 'Anton,"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif';
-const C = { hot: '#f0c850', foe: '#e0322d', me: '#5da55f', ink: '#fff', cash: '#7ecb78', armor: '#5fb0d8', dark: 'rgba(0,0,0,.66)' };
+const C = { hot: '#f0c850', foe: '#e0322d', me: '#5da55f', ink: '#fff', armor: '#5fb0d8', dark: 'rgba(0,0,0,.66)' };
 let btnRects = [];
 
 function render(t) {
@@ -1089,15 +1093,10 @@ function drawShot(map, s, u, side, t) {
 function hud(cx, cy, u, t, w, h, side) {
   const X = side ? Math.min(u * 41, w * .43) : w / 2 - u * 5, Y = side ? u * 39 : h / 2 - u * 5;
   const L = cx - X, R = cx + X, T = cy - Y, B = cy + Y, wp = WEAPONS[game.weapon];
-  // 右上：星級（依已造成的傷害）、武器、金額
-  const stars = Math.ceil((MAX_HP - game.foe) / MAX_HP * 5);
-  for (let i = 0; i < 5; i++) star(R - u * (2.4 + i * 5), T + u * 2.4, u * 2.4, i < stars);
-  const cd = clamp((t - game.lastShot) / wp.cooldown, 0, 1);
-  weaponIcon(game.weapon, R, T + u * 6.5, u * (game.weapon === 'pistol' ? .5 : .55) * (side ? .75 : 1), cd < 1 ? '#8d9296' : C.ink);
-  text(`${wp.name} ${wp.dmg}`, R, T + u * 19.5, u * 3.8, C.ink, 'right');
-  text('$' + game.cash.toLocaleString('en-US'), R, T + u * 25, u * 5, C.cash, 'right');
-  const gain = 1 - (t - fx.hit) / 1400;
-  if (gain > 0 && game.phase === 'playing' && game.cashGain) { ctx.globalAlpha = Math.min(1, gain * 2); text('+$' + game.cashGain.toLocaleString('en-US'), R, T + u * 30.5, u * 4, C.ink, 'right'); ctx.globalAlpha = 1; }
+  // 右上：只顯示目前的槍（冷卻中變灰）
+  const cd = clamp((t - game.lastShot) / wp.cooldown, 0, 1), tone = cd < 1 ? '#8d9296' : C.ink;
+  weaponIcon(game.weapon, R, T + u, u * (game.weapon === 'pistol' ? .5 : .55) * (side ? .75 : 1), tone);
+  text(wp.name, R, T + u * (side ? 13.5 : 16.5), u * 4.4, tone, 'right');
   // 左下：雷達與血條（準備畫面讓位給按鈕）
   if (game.phase !== 'ready') side ? radar(L, B - u * 19, u * 23, u * 14, u, t, wp, cd) : radar(L, B - u * 27, u * 34, u * 21, u, t, wp, cd);
   // 左上：提示框
@@ -1106,11 +1105,11 @@ function hud(cx, cy, u, t, w, h, side) {
   if (msg) helpBox(msg, L, T, u, X - u * 2);
   // 下方：任務字幕
   if (game.phase === 'playing' && t - game.phaseAt > 700 && t - game.phaseAt < 5000) segments([['解決 ', C.ink], ['對手', '#ff6058'], ['。', C.ink]], side ? cx + u * 8 : cx, B - u * 3, u * 5);
-  if (game.connected) text(`● 已連線 房號${net.code} ${net.rtt}ms`, R, B - u * 5.5, u * 2.8, C.cash, 'right');
+  if (game.connected) text(`● 已連線 房號${net.code} ${net.rtt}ms`, R, B - u * 5.5, u * 2.8, '#7ecb78', 'right');
   if (settings.bones) {
     const f = vision.own?.f, x = R, a = `${vision.delegate} 人形${vision.ms.pose.toFixed(0)}ms ${settings.aimMode === 'card' ? '圖卡' + vision.ms.card.toFixed(0) : '手' + vision.ms.hand.toFixed(0)}ms`;
     text(a, x, B - u * 14, u * 2.8, C.ink, 'right');
-    if (f) text(`${f.one ? '比1' : f.four ? (g.five ? '比5' : '比4') : '其他'} 拇指${f.thumb.toFixed(2)} 仰角${f.pitch.toFixed(0)}°`, x, B - u * 10, u * 2.8, C.armor, 'right');
+    if (f) text(`${f.one ? '比槍' : f.three ? '比3' : f.four ? (g.five ? '比5' : '比4') : '其他'} 拇指${f.thumb.toFixed(2)} 仰角${f.pitch.toFixed(0)}°`, x, B - u * 10, u * 2.8, C.armor, 'right');
   }
 }
 function segments(parts, cx, y, size) {
@@ -1127,12 +1126,6 @@ function helpBox(msg, x, y, u, maxW) {
   ctx.fillStyle = C.dark; ctx.fillRect(x, y, w, lines.length * size * 1.4 + u * 2.4);
   ctx.fillStyle = C.ink; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
   lines.forEach((l, i) => ctx.fillText(l, x + u * 2, y + u * 1.2 + size * 1.4 * (i + .5)));
-}
-function star(x, y, r, on) {
-  ctx.beginPath();
-  for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, k = i % 2 ? r * .45 : r; ctx.lineTo(x + Math.cos(a) * k, y + Math.sin(a) * k); }
-  ctx.closePath(); ctx.lineJoin = 'round'; ctx.lineWidth = r * .5; ctx.strokeStyle = on ? '#000' : 'rgba(0,0,0,.45)'; ctx.stroke();
-  ctx.fillStyle = on ? '#fff' : 'rgba(255,255,255,.3)'; ctx.fill();
 }
 const ICONS = {     // 原創剪影；右上角為原點，槍口朝左
   pistol: 'M-34 0H-3L0 3V9H-3L1 22H-11L-13 13H-20Q-23 13-23 9H-34Z',
@@ -1179,7 +1172,7 @@ function overlay(cx, cy, u, w, h, x, y, t) {
   if (p === 'playing' && age < 700 && t - fx.hurt > 1300) return text('開戰！', cx, cy - u * 18, u * 14, C.hot);
   if (p === 'over' || p === 'offline') {
     const [title, sub, color] = p === 'offline' ? ['連線中斷', '對手已離線', '#c8281f'] : {
-      win: ['VICTORY', `勝利　獲得 $${WIN_BONUS.toLocaleString('en-US')}`, C.hot], lose: ['DEFEAT', '失敗　你被擊倒了', '#c8281f'], draw: ['DRAW', '平手　兩人同時倒下', C.ink] }[game.result];
+      win: ['VICTORY', '勝利　你擊倒了對手', C.hot], lose: ['DEFEAT', '失敗　你被擊倒了', '#c8281f'], draw: ['DRAW', '平手　兩人同時倒下', C.ink] }[game.result];
     // 畫面褪成黑白 → 橫幅大字由大縮小落定
     ctx.globalCompositeOperation = 'saturation'; ctx.fillStyle = '#808080'; ctx.globalAlpha = clamp(age / 500, 0, 1); ctx.fillRect(x, y, w, h);
     ctx.globalCompositeOperation = 'source-over'; ctx.fillStyle = 'rgba(0,0,0,.4)'; ctx.fillRect(x, y, w, h); ctx.globalAlpha = 1;
@@ -1250,7 +1243,7 @@ async function enter(mode) {
   if (mode === 'guest' && !/^\d{4}$/.test(code)) { $('err').textContent = '請輸入 4 位數房號。'; return; }
   const my = ++session, alive = () => my === session;
   unlockAudio(); askGyro(); goFullscreen();     // 都必須在點擊當下呼叫
-  Object.assign(game, { mode, round: 0, cash: 0, cashGain: 0, connected: false, notice: '' });
+  Object.assign(game, { mode, round: 0, connected: false, notice: '' });
   $('err').textContent = ''; net.log = []; netLog('開啟鏡頭，請允許使用相機…');
   document.querySelector('.acts').hidden = true; $('wait').hidden = false; $('codeBox').hidden = true;
   try {
