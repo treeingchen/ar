@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>AR 對決：雙人槍戰原型</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#10151a">
+<link rel="icon" href="data:,">
+<!--
+  程式架構（全部在本檔案內，依序往下）
+  ┌─ 1. CONFIG    可調參數：武器、手勢門檻、判定半徑
+  ├─ 2. State     唯一的遊戲狀態 game + 使用者設定 settings
+  ├─ 3. Camera    後置鏡頭、鏡頭切換
+  ├─ 4. Vision    MediaPipe Pose + Hand，兩個模型輪流推論
+  ├─ 5. Gesture   手部 21 點 → 比 1 / 比 5 / 扣扳機 / 手腕上抬
+  ├─ 6. Combat    開火、命中判定（準心對 Pose 頭部圓與軀幹多邊形）
+  ├─ 7. Net       PeerJS。房主是血量的唯一裁判
+  ├─ 8. Flow      lobby → ready → countdown → playing → over
+  ├─ 9. Render    drawEye() 畫一隻眼；VR 模式呼叫兩次
+  ├─10. Audio     WebAudio 合成音效
+  └─11. UI        DOM 按鈕、設定面板、主迴圈
+
+  網址參數：?room=1234 直接帶入房號　?cpu=1 強制 CPU 推論
+            ?peer=192.168.1.5:9000 改用自架的 PeerServer
+-->
+<style>
+  :root{--bg:#10151a;--panel:#1a2229;--line:#33404a;--ink:#f1efe8;--dim:#a3b0b8;--hot:#ff7a2f;--foe:#ff4d4d;--me:#5fd38d}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;
+    font:16px/1.5 system-ui,-apple-system,"PingFang TC","Noto Sans TC","Microsoft JhengHei",sans-serif;
+    -webkit-user-select:none;user-select:none;overscroll-behavior:none}
+  [hidden]{display:none!important}
+  video{position:fixed;width:2px;height:2px;opacity:.01;pointer-events:none}
+  #view{position:fixed;inset:0;width:100%;height:100%;touch-action:none;display:block}
+  button,input,select{font:inherit;color:inherit}
+  button{border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:11px 16px;min-height:44px;cursor:pointer}
+  button:active{background:#26313a}
+  button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+  button.primary{background:var(--hot);border-color:var(--hot);color:#1c0d03;font-weight:700}
+  button:disabled{opacity:.5}
+
+  #lobby{position:fixed;inset:0;background:var(--bg);overflow:auto;display:flex;
+    padding:max(20px,env(safe-area-inset-top)) max(20px,env(safe-area-inset-right)) max(20px,env(safe-area-inset-bottom)) max(20px,env(safe-area-inset-left))}
+  .sheet{margin:auto;width:100%;max-width:720px;display:grid;gap:24px}
+  @media (min-width:640px){.sheet{grid-template-columns:1fr 1fr;gap:36px;align-items:center}}
+  h1{font-size:34px;line-height:1.15;margin:0 0 8px;font-weight:800}
+  .sheet p{margin:0;color:var(--dim)}
+  .moves{list-style:none;margin:18px 0 0;padding:0;display:grid;gap:8px;font-size:15px}
+  .moves li{display:grid;grid-template-columns:32px 1fr;align-items:baseline}
+  .acts{display:grid;gap:12px}
+  .join{display:grid;grid-template-columns:1fr auto;gap:8px}
+  .join input{width:100%;min-width:0;background:#0b0f13;border:1px solid var(--line);border-radius:8px;padding:10px 14px;font-size:20px;letter-spacing:.2em;font-variant-numeric:tabular-nums}
+  .join input::placeholder{letter-spacing:0;font-size:16px;color:#7d8b94}
+  #err{color:#ffb4a8;font-size:15px;white-space:pre-line}
+
+  #bar{position:fixed;top:max(6px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);display:flex;gap:6px;opacity:.75;transition:opacity .4s}
+  #bar.quiet{opacity:.22}
+  #bar button{white-space:nowrap;padding:6px 12px;font-size:14px;background:#10151acc}
+  .panel{position:fixed;background:#141b21f2;border:1px solid var(--line);border-radius:12px;padding:18px}
+  #wait{left:50%;bottom:max(16px,env(safe-area-inset-bottom));transform:translateX(-50%);text-align:center;width:min(340px,calc(100% - 32px))}
+  #wait b{display:block;font-size:44px;line-height:1.2;letter-spacing:.12em;font-variant-numeric:tabular-nums}
+  #wait p{margin:0 0 12px;color:var(--dim);font-size:14px}
+  #settings{right:12px;top:12px;bottom:12px;width:min(320px,calc(100% - 24px));overflow:auto;display:grid;gap:14px;align-content:start}
+  #settings label{display:grid;gap:4px;font-size:14px;color:var(--dim)}
+  #settings label.row{grid-template-columns:auto 1fr;align-items:center;gap:10px;color:var(--ink)}
+  #settings input[type=range]{width:100%;accent-color:var(--hot);height:28px}
+  #settings input[type=checkbox]{width:22px;height:22px;accent-color:var(--hot)}
+  #settings select{background:#0b0f13;border:1px solid var(--line);border-radius:8px;padding:9px;width:100%}
+  #rotate{left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;pointer-events:none;width:max-content;max-width:85%}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted autoplay></video>
+<canvas id="view"></canvas>
+
+<div id="bar" hidden>
+  <button id="bVR"></button><button id="bSet">設定</button><button id="bExit">離開</button>
+</div>
+
+<div id="wait" class="panel" hidden>
+  <p>把房號告訴對手，或傳連結</p><b id="code"></b>
+  <p id="waitMsg">等待對手加入…</p>
+  <button id="bShare" class="primary">分享連結</button>
+</div>
+
+<div id="rotate" class="panel" hidden>VR 模式請把手機轉成橫向</div>
+
+<div id="settings" class="panel" hidden>
+  <button id="bClose">關閉設定</button>
+  <label>鏡頭<select id="sCam"></select></label>
+  <label>畫面縮放（數字小，看到的範圍較大）<input id="sZoom" type="range" min="0.5" max="1.5" step="0.05"></label>
+  <label>雙眼間距（影像重疊時調整）<input id="sIpd" type="range" min="-0.15" max="0.15" step="0.01"></label>
+  <label>開槍手勢靈敏度<input id="sSens" type="range" min="0.6" max="1.5" step="0.05"></label>
+  <label class="row"><input id="sBones" type="checkbox">顯示 AI 骨架與手勢數值</label>
+  <label class="row"><input id="sSound" type="checkbox">音效</label>
+  <button id="bHurt">測試受擊（單人練習）</button>
+</div>
+
+<div id="lobby"><div class="sheet">
+  <div>
+    <h1>AR 對決</h1>
+    <p>用手比槍，把準心對準對手，先把對方血量打到 0 就贏。</p>
+    <ul class="moves">
+      <li><span>☝️</span><span>比 1：手槍，傷害 15</span></li>
+      <li><span>🖐️</span><span>比 5：霰彈槍，傷害 30，裝填較久</span></li>
+      <li><span>💥</span><span>拇指往下扣，或手腕快速上抬：開槍</span></li>
+    </ul>
+  </div>
+  <div class="acts">
+    <button id="bHost" class="primary">建立房間</button>
+    <div class="join"><input id="room" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="輸入 4 位數房號" aria-label="房號"><button id="bJoin">加入</button></div>
+    <button id="bSolo">單人練習（不需連線）</button>
+    <div id="err" role="alert"></div>
+  </div>
+</div></div>
+
+<script type="module">
+/* ───────────────────────── 1. CONFIG ───────────────────────── */
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
+const MODELS = 'https://storage.googleapis.com/mediapipe-models';
+const PEERJS = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.5/dist/peerjs.min.js';
+const MAX_HP = 100;
+// spread / tolerance 是相對於「影像高度」的比例
+const WEAPONS = {
+  pistol:  { name: '手槍',   dmg: 15, cooldown: 450,  spread: 0,    tolerance: .012 },
+  shotgun: { name: '霰彈槍', dmg: 30, cooldown: 1600, spread: .15,  tolerance: .008 },
+};
+const GESTURE = {
+  minHandSize: .20,     // 手的外框對角線需大於畫面高度 20%，藉此排除遠處對手的手
+  switchHold: 200,      // 換槍手勢要維持多久 (ms)
+  thumbOpen: .50,       // 拇指開合度（除以手掌長度）高於此值才算「比 5」
+  thumbDrop: .15, thumbMax: .62, thumbWindow: 500,  // 扣扳機：500ms 內下降超過 .15，且扣下後低於 .62
+  flickDeg: 26, flickWindow: 280,  // 手腕上抬角度 / 時間窗 (ms)
+  readyHold: 1500,      // 比 5 維持多久視為「準備 / 再玩一次」
+};
+const POSE_MEMORY = 450;  // 對手短暫被自己的手擋住時，仍沿用最後位置 (ms)
+
+/* ───────────────────────── 2. State ───────────────────────── */
+const $ = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const video = $('cam'), canvas = $('view'), ctx = canvas.getContext('2d', { alpha: false });
+const settings = Object.assign({ vr: false, zoom: 1, ipd: 0, sens: 1, bones: true, sound: true, cam: '' },
+  (() => { try { return JSON.parse(localStorage.arDuel || '{}'); } catch { return {}; } })());
+const save = () => { try { localStorage.arDuel = JSON.stringify(settings); } catch {} };
+
+const game = {
+  mode: null,            // 'host' | 'guest' | 'solo'
+  phase: 'lobby',        // lobby | ready | countdown | playing | over
+  round: 0, me: MAX_HP, foe: MAX_HP,
+  ready: false, foeReady: false, won: false,
+  phaseAt: 0, weapon: 'pistol', lastShot: -1e9,
+  notice: '', connected: false,
+};
+const fx = { hurt: -1e9, hit: -1e9, hitText: '', shot: null };
+const now = () => performance.now();
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+/* ───────────────────────── 3. Camera ───────────────────────── */
+let stream = null;
+async function startCamera() {
+  if (!isSecureContext || !navigator.mediaDevices?.getUserMedia)
+    throw new Error('瀏覽器不允許開啟鏡頭。請用 https:// 網址開啟，不能直接點檔案或用 http://區網 IP。');
+  stopCamera();
+  const size = { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
+  const open = v => navigator.mediaDevices.getUserMedia({ audio: false, video: { ...size, ...v } });
+  try {
+    try { stream = await open(settings.cam ? { deviceId: { exact: settings.cam } } : { facingMode: { ideal: 'environment' } }); }
+    catch (e) {
+      if (!settings.cam || e.name === 'NotAllowedError') throw e;
+      settings.cam = ''; save();       // 記住的鏡頭已不存在，退回預設後鏡頭
+      stream = await open({ facingMode: { ideal: 'environment' } });
+    }
+  } catch (e) {
+    throw new Error({
+      NotAllowedError: '沒有鏡頭權限。請在瀏覽器的網站設定允許相機，再重新整理。',
+      NotFoundError: '找不到鏡頭。',
+      NotReadableError: '鏡頭被其他 App 占用，請關閉後再試。',
+    }[e.name] || '無法開啟鏡頭：' + e.message);
+  }
+  video.srcObject = stream;
+  await video.play();
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  $('sCam').replaceChildren(new Option('自動（後置）', ''), ...cams.map((d, i) => new Option(d.label || '鏡頭 ' + (i + 1), d.deviceId)));
+  $('sCam').value = settings.cam;
+}
+function stopCamera() { stream?.getTracks().forEach(t => t.stop()); stream = null; }
+
+/* ───────────────────────── 4. Vision ───────────────────────── */
+const vision = { status: 'idle', delegate: params.has('cpu') ? 'CPU' : 'GPU', pose: null, hand: null,
+  turn: 0, nextAt: 0, lastTime: -1, fails: 0, ms: { pose: 0, hand: 0 }, foe: null, own: null };
+let mp = null, fileset = null;
+
+async function loadVision() {
+  if (vision.status === 'ok' || vision.status === 'loading') return;
+  vision.status = 'loading';
+  try {
+    mp ??= await import(MP + '/vision_bundle.mjs');
+    fileset ??= await mp.FilesetResolver.forVisionTasks(MP + '/wasm');
+    try { await createModels(); }
+    catch (e) {
+      if (vision.delegate === 'CPU') throw e;
+      console.warn('GPU 推論無法使用，改用 CPU', e);
+      vision.delegate = 'CPU'; await createModels();
+    }
+    vision.status = 'ok';
+  } catch (e) { console.error(e); vision.status = 'error'; }
+}
+async function createModels() {
+  vision.pose?.close(); vision.hand?.close(); vision.pose = vision.hand = null;
+  const base = path => ({ baseOptions: { modelAssetPath: MODELS + path, delegate: vision.delegate }, runningMode: 'VIDEO' });
+  vision.pose = await mp.PoseLandmarker.createFromOptions(fileset, {
+    ...base('/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task'), numPoses: 1 });
+  vision.hand = await mp.HandLandmarker.createFromOptions(fileset, {
+    ...base('/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'), numHands: 3 });   // 對手兩隻手 + 自己一隻，少於 3 會被對手佔滿
+}
+// 每次只跑一個模型，Pose / Hand 輪流，避免單一畫面更新卡太久
+function stepVision(t) {
+  if (vision.status !== 'ok' || t < vision.nextAt || video.readyState < 2 || video.currentTime === vision.lastTime) return;
+  vision.lastTime = video.currentTime;
+  const kind = vision.turn++ % 2 ? 'pose' : 'hand', t0 = now();
+  try {
+    if (kind === 'pose') readFoe(vision.pose.detectForVideo(video, t0), t0);
+    else readHand(vision.hand.detectForVideo(video, t0), t0);
+    vision.fails = 0;
+  } catch (e) {
+    console.warn(kind, e);
+    if (++vision.fails >= 5) {
+      if (vision.delegate === 'CPU') { vision.status = 'error'; return; }
+      vision.delegate = 'CPU'; vision.status = 'loading'; vision.fails = 0;
+      createModels().then(() => vision.status = 'ok', () => vision.status = 'error');
+      return;
+    }
+  }
+  const cost = now() - t0;
+  vision.ms[kind] += (cost - vision.ms[kind]) * .15;
+  vision.nextAt = now() + Math.min(cost * .4, 30);   // 留時間給畫面更新
+}
+// Pose 33 點 → 頭部圓 + 軀幹四邊形（單位：影像像素）
+function readFoe(res, t) {
+  const lm = res.landmarks[0];
+  if (!lm || Math.min(lm[11].visibility, lm[12].visibility) < .5) return;
+  const W = video.videoWidth, H = video.videoHeight, p = lm.map(q => ({ x: q.x * W, y: q.y * H, v: q.visibility }));
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  const sh = mid(p[11], p[12]), hip = mid(p[23], p[24]), ears = mid(p[7], p[8]);
+  const size = Math.max(dist(p[11], p[12]), dist(sh, hip) * .6);   // 側身時肩寬會變窄，用軀幹長補
+  const r = Math.max(dist(p[7], p[8]) * .7, size * .32);
+  vision.foe = { t, p, size, head: { x: ears.x, y: ears.y, r }, torso: [p[11], p[12], p[24], p[23]], pad: size * .12,
+    top: { x: ears.x, y: ears.y - r * 1.5 } };
+}
+const foeNow = () => vision.foe && now() - vision.foe.t < POSE_MEMORY ? vision.foe : null;
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+/* ───────────────────────── 5. Gesture ───────────────────────── */
+const g = { cand: null, candAt: 0, thumbArmed: true, thumbLow: 1, thumb: [], flickArmed: true, pitch: [], seenAt: 0, trackedFrom: 0,
+  gripFrom: 0, gripAt: 0, five: false, holdArmed: false, openFrom: 0, relaxFrom: 0 };
+
+const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+// 用公制 3D 座標計算，手指朝向鏡頭前方、畫面上被壓短時仍可判斷
+function handFeatures(w) {
+  const straight = m => d3(w[m], w[m + 3]) / (d3(w[m], w[m + 1]) + d3(w[m + 1], w[m + 2]) + d3(w[m + 2], w[m + 3]));
+  const [i, m, r, p] = [5, 9, 13, 17].map(straight), palm = d3(w[0], w[9]);
+  const thumb = Math.min(d3(w[4], w[5]), d3(w[4], w[17]) * .85) / palm;   // 越小＝拇指越貼近手掌
+  const pitch = Math.atan2(w[0].y - w[9].y, Math.hypot(w[9].x - w[0].x, w[9].z - w[0].z)) * 180 / Math.PI;
+  const one = i > .85 && [m, r, p].every(v => v < .75);
+  const four = [i, m, r, p].every(v => v > .76);
+  return { one, four, thumb, pitch, fingers: [i, m, r, p] };
+}
+function readHand(res, t) {
+  const H = video.videoHeight, W = video.videoWidth;
+  let best = null, bestSize = GESTURE.minHandSize * H;
+  res.landmarks.forEach((lm, k) => {
+    const xs = lm.map(q => q.x * W), ys = lm.map(q => q.y * H);
+    const s = Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+    if (s > bestSize) { bestSize = s; best = { p: xs.map((x, n) => ({ x, y: ys[n] })), world: res.worldLandmarks[k] }; }
+  });
+  if (!best) {
+    if (t - g.seenAt > 300) { vision.own = null; g.trackedFrom = 0; g.gripFrom = 0; g.thumbArmed = true; g.thumb.length = 0; g.cand = null; g.pitch.length = 0; g.five = false; }
+    trackHold(t); return;
+  }
+  const f = handFeatures(best.world);
+  g.seenAt = t; g.trackedFrom ||= t;
+  vision.own = { t, p: best.p, f };
+  gestureStep(f, t);
+}
+function gestureStep(f, t) {
+  // 換槍：手勢需穩定維持一小段時間
+  const cand = f.one ? 'pistol' : f.four && f.thumb > GESTURE.thumbOpen ? 'shotgun' : null;
+  g.five = cand === 'shotgun';
+  if (cand !== g.cand) { g.cand = cand; g.candAt = t; }
+  if (cand && cand !== game.weapon && t - g.candAt >= GESTURE.switchHold) {
+    game.weapon = cand; g.thumbArmed = true; g.gripFrom = t; g.pitch.length = 0; sound('switch');   // 清掉換手勢造成的角度跳動
+  }
+  trackHold(t);
+  // 握槍姿勢：手槍看「1」，霰彈槍只看四指（扣拇指時會變成「4」）
+  const grip = game.weapon === 'pistol' ? f.one : f.four;
+  if (grip) { g.gripFrom ||= t; g.gripAt = t; } else if (t - g.gripAt > 300) g.gripFrom = 0;
+  const steady = g.gripFrom && t - g.gripFrom > 250;
+  // 扳機 A：拇指由張開 → 扣下
+  // 用「相對下降量」而非固定門檻，因為每個人的手與追蹤狀態會讓數值整體偏移
+  if (!grip || !steady) g.thumb.length = 0;
+  else {
+    const drop = GESTURE.thumbDrop / settings.sens;
+    g.thumb.push({ t, v: f.thumb });
+    while (t - g.thumb[0].t > GESTURE.thumbWindow) g.thumb.shift();
+    if (g.thumbArmed) {
+      if (Math.max(...g.thumb.map(q => q.v)) - f.thumb > drop && f.thumb < GESTURE.thumbMax) {
+        g.thumbArmed = false; g.thumbLow = f.thumb; fire('thumb');
+      }
+    } else {                                     // 拇指要先重新張開，才能扣下一發
+      g.thumbLow = Math.min(g.thumbLow, f.thumb);
+      if (f.thumb - g.thumbLow > drop * .7) { g.thumbArmed = true; g.thumb.length = 0; }
+    }
+  }
+  // 扳機 B：手腕在短時間內快速上抬（只看手掌本身的角度，所以轉頭不會誤觸）
+  if (game.weapon === 'pistol' ? f.four : f.one) g.pitch.length = 0;   // 正在換槍，不算上抬
+  g.pitch.push({ t, v: f.pitch });
+  while (t - g.pitch[0].t > GESTURE.flickWindow) g.pitch.shift();
+  const rise = f.pitch - Math.min(...g.pitch.map(q => q.v));
+  if (rise < 8) g.flickArmed = true;
+  if (g.flickArmed && steady && rise > GESTURE.flickDeg / settings.sens) { g.flickArmed = false; fire('flick'); }
+}
+// 戴上眼鏡後摸不到螢幕：在準備／結算畫面「比 5 維持 1.5 秒」等同按下按鈕。
+// 必須先放下手（非 5）再比，避免上一局的霰彈槍手勢直接觸發。
+function trackHold(t) {
+  const can = (game.phase === 'ready' || (game.phase === 'over' && t - game.phaseAt > 1500)) && canReady();
+  if (!can) { g.holdArmed = false; g.openFrom = g.relaxFrom = 0; return; }
+  if (!g.five) { g.openFrom = 0; g.relaxFrom ||= t; if (t - g.relaxFrom > 300) g.holdArmed = true; return; }
+  g.relaxFrom = 0;
+  if (!g.holdArmed) return;
+  g.openFrom ||= t;
+  if (t - g.openFrom > GESTURE.readyHold) { g.openFrom = 0; g.holdArmed = false; setReady(); }
+}
+const holdProgress = () => g.openFrom ? clamp((now() - g.openFrom) / GESTURE.readyHold, 0, 1) : 0;
+
+/* ───────────────────────── 6. Combat ───────────────────────── */
+function fire(source) {
+  if (game.phase !== 'playing' && game.phase !== 'ready') return;   // ready 階段可試射，不扣血
+  const w = WEAPONS[game.weapon], t = now();
+  if (t - game.lastShot < w.cooldown) return;
+  game.lastShot = t;
+  const W = video.videoWidth || 1280, H = video.videoHeight || 720, aim = { x: W / 2, y: H / 2 };
+  const shots = [aim];
+  if (w.spread) {
+    const turn = Math.random() * Math.PI;
+    for (const [n, k] of [[6, .5], [9, .95]]) for (let i = 0; i < n; i++) {
+      const a = turn + i / n * Math.PI * 2, r = w.spread * H * k;
+      shots.push({ x: aim.x + Math.cos(a) * r, y: aim.y + Math.sin(a) * r });
+    }
+  }
+  const foe = foeNow();
+  let part = null;
+  for (const s of shots) { s.hit = hitTest(foe, s, w.tolerance * H); part = s.hit === 'head' ? 'head' : part || s.hit; }
+  const own = vision.own && t - vision.own.t < 400 ? vision.own.p[8] : { x: W / 2, y: H * .95 };
+  fx.shot = { t, shots, from: { ...own }, weapon: game.weapon, source };
+  sound(game.weapon);
+  if (!part) return;
+  fx.hit = t;
+  fx.hitText = (part === 'head' ? '爆頭' : '命中') + (game.phase === 'playing' ? ' −' + w.dmg : '');
+  sound('hit');
+  if (game.phase === 'playing') dealDamage(game.weapon, part);
+}
+function hitTest(foe, s, tol) {
+  if (!foe) return null;
+  if (dist(s, foe.head) < foe.head.r + tol) return 'head';
+  const q = foe.torso; let inside = false;
+  for (let i = 0, j = 3; i < 4; j = i++) {
+    const a = q[i], b = q[j];
+    if ((a.y > s.y) !== (b.y > s.y) && s.x < (b.x - a.x) * (s.y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+    const k = clamp(((s.x - a.x) * (b.x - a.x) + (s.y - a.y) * (b.y - a.y)) / (dist(a, b) ** 2 || 1), 0, 1);
+    if (dist(s, { x: a.x + k * (b.x - a.x), y: a.y + k * (b.y - a.y) }) < foe.pad + tol) return 'torso';
+  }
+  return inside ? 'torso' : null;
+}
+// 我打中對手
+function dealDamage(weapon, part) {
+  game.foe = Math.max(0, game.foe - WEAPONS[weapon].dmg);
+  if (game.mode !== 'solo') send({ t: 'hit', round: game.round, weapon, part, hp: game.foe });
+  if (game.foe === 0 && game.mode !== 'guest') finish(true);   // guest 等房主裁定
+}
+// 我被打中
+function takeHit() {
+  fx.hurt = now(); sound('hurt'); navigator.vibrate?.([90, 40, 90]);
+}
+
+/* ───────────────────────── 7. Net (PeerJS) ─────────────────────────
+   訊息：ready | start{round} | hit{round,weapon,part,hp} | state{round,you,me} | over{round,youWin} | ping/pong | full | bye
+   房主持有兩邊血量。雙方幾乎同時開槍時，以先到房主的那一發為準，兩邊結果必定一致。   */
+const net = { peer: null, conn: null, code: '', seen: 0, rtt: 0, timer: 0, retryAt: 0, lib: null };
+const peerId = code => 'ar-duel-v1-' + code;
+function loadPeerLib() {
+  return net.lib ??= new Promise((ok, no) => {
+    const s = document.createElement('script'); s.src = PEERJS; s.onload = ok;
+    s.onerror = () => { net.lib = null; no(new Error('無法載入連線元件，請檢查網路。')); };
+    document.head.append(s);
+  });
+}
+function peerOptions() {
+  const custom = params.get('peer'); if (!custom) return {};
+  const [host, port] = custom.split(':');
+  return { host, port: +(port || 443), path: '/', secure: !port || port === '443' };
+}
+async function openPeer(isHost, code) {
+  await loadPeerLib();
+  return new Promise((ok, no) => {
+    const id = isHost ? peerId(code) : undefined;
+    const peer = id ? new Peer(id, peerOptions()) : new Peer(peerOptions());
+    let opened = false;
+    const timer = setTimeout(() => { if (!opened) { peer.destroy(); no(new Error('連不上配對伺服器，請檢查網路後再試。')); } }, 15000);
+    peer.on('open', () => { if (!opened) { opened = true; clearTimeout(timer); ok(peer); } });
+    peer.on('error', e => {
+      if (!opened) { clearTimeout(timer); peer.destroy(); no(Object.assign(new Error('連線失敗：' + e.type), { type: e.type })); }
+      else if (e.type === 'peer-unavailable') game.notice = '找不到房間 ' + net.code + '，持續重試中';
+      else console.warn('peer', e.type);
+    });
+    peer.on('disconnected', () => { if (opened) setTimeout(() => { if (net.peer === peer && !peer.destroyed && peer.disconnected) peer.reconnect(); }, 1500); });
+  });
+}
+async function hostRoom() {
+  for (let i = 0; ; i++) {
+    const code = String(1000 + Math.floor(Math.random() * 9000));
+    try { net.peer = await openPeer(true, code); net.code = code; break; }
+    catch (e) { if (e.type !== 'unavailable-id' || i > 5) throw e; }    // 房號撞號就換一個
+  }
+  net.peer.on('connection', c => {
+    c.on('open', () => {
+      if (net.conn?.open && now() - net.seen < 3000) { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); return; }
+      attach(c);
+    });
+  });
+}
+async function joinRoom(code) { net.code = code; net.peer = await openPeer(false); dial(); }
+function dial() {
+  net.retryAt = now() + 5000;
+  if (!net.peer || net.peer.destroyed || net.peer.disconnected) return;
+  const c = net.peer.connect(peerId(net.code), { reliable: true, serialization: 'json' });
+  c?.on('open', () => net.conn?.open && game.connected ? c.close() : attach(c));
+}
+function attach(c) {
+  const old = net.conn; net.conn = c; net.seen = now(); old?.close();
+  c.on('data', m => { if (net.conn === c) receive(m); });
+  c.on('close', () => { if (net.conn === c) dropped(); });
+  game.connected = true; game.notice = '';
+  $('wait').hidden = true;
+  toReady(); sound('join');
+}
+function dropped() {
+  const c = net.conn; net.conn = null; c?.close();
+  if (!game.connected) return;
+  game.connected = false; game.notice = '對手斷線，等待重新連線';
+  toReady(); net.retryAt = now() + 1000;
+}
+const send = m => { if (net.conn?.open) net.conn.send(m); };
+function netTick() {
+  if (game.connected) {
+    if (now() - net.seen > 6000) return dropped();
+    send({ t: 'ping', at: now() });
+  } else if (game.mode === 'guest' && net.peer && now() > net.retryAt) dial();
+}
+function receive(m) {
+  if (!m || typeof m !== 'object') return;
+  net.seen = now();
+  const host = game.mode === 'host';
+  switch (m.t) {
+    case 'ping': send({ t: 'pong', at: m.at }); break;
+    case 'pong': net.rtt = Math.round(now() - m.at); break;
+    case 'full': dropped(); game.notice = '這個房間已經有兩個人了'; net.retryAt = now() + 5000; break;
+    case 'bye': dropped(); break;
+    case 'ready': game.foeReady = true; maybeStart(); break;
+    case 'start': if (!host) startRound(m.round); break;
+    case 'hit': {
+      const w = Object.hasOwn(WEAPONS, m.weapon) && WEAPONS[m.weapon];
+      if (!w || m.round !== game.round || game.phase === 'over') break;
+      if (host) {
+        if (game.phase !== 'playing') break;
+        game.me = Math.max(0, game.me - w.dmg);     // 傷害以本機武器表為準，不採信對方數字
+        send({ t: 'state', round: game.round, you: game.foe, me: game.me });
+      } else game.me = clamp(+m.hp || 0, 0, MAX_HP);
+      takeHit();
+      if (host && game.me === 0) finish(false);
+      break;
+    }
+    case 'state': if (!host && m.round === game.round) { game.me = m.you; game.foe = m.me; } break;
+    case 'over': if (!host && m.round === game.round) { game[m.youWin ? 'foe' : 'me'] = 0; endRound(!!m.youWin); } break;
+  }
+}
+
+/* ───────────────────────── 8. Flow ───────────────────────── */
+function setPhase(p) { game.phase = p; game.phaseAt = now(); }
+const canReady = () => !game.ready && (game.mode === 'solo' || game.connected);
+function toReady() {
+  game.ready = false; game.foeReady = game.mode === 'solo'; game.me = game.foe = MAX_HP; setPhase('ready');
+}
+function setReady() {      // 準備 / 再玩一次
+  if (!canReady() || (game.phase !== 'ready' && game.phase !== 'over')) return;
+  game.ready = true; sound('switch'); send({ t: 'ready' }); maybeStart();
+}
+function maybeStart() {
+  if (game.mode === 'guest' || !game.ready || !game.foeReady) return;
+  const round = game.round + 1;
+  send({ t: 'start', round }); startRound(round);
+}
+function startRound(round) {
+  Object.assign(game, { round, me: MAX_HP, foe: MAX_HP, ready: false, foeReady: game.mode === 'solo', lastShot: -1e9 });
+  setPhase('countdown'); sound('switch');
+}
+function finish(iWin) { send({ t: 'over', round: game.round, youWin: !iWin }); endRound(iWin); }
+function endRound(iWin) { if (game.phase === 'over') return; game.won = iWin; setPhase('over'); sound(iWin ? 'win' : 'lose'); }
+
+/* ───────────────────────── 9. Render ───────────────────────── */
+const POSE_LINES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28],[0,7],[0,8]];
+const HAND_LINES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const FONT = 'system-ui,-apple-system,"PingFang TC","Noto Sans TC",sans-serif';
+const C = { hot: '#ff7a2f', foe: '#ff4d4d', me: '#5fd38d', ink: '#f1efe8', dark: 'rgba(12,17,21,.72)' };
+let btnRects = [];
+
+function render(t) {
+  const dpr = Math.min(devicePixelRatio || 1, 2, 1920 / Math.max(innerWidth, innerHeight));
+  const w = Math.round(innerWidth * dpr), h = Math.round(innerHeight * dpr);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  btnRects = [];
+  if (settings.vr) {
+    const half = w / 2;
+    drawEye(0, 0, half, h, -1, t);
+    drawEye(half, 0, half, h, 1, t);
+    ctx.fillStyle = '#000'; ctx.fillRect(half - 1, 0, 2, h);
+  } else drawEye(0, 0, w, h, 0, t);
+}
+// side: -1 左眼 / 1 右眼 / 0 單眼。單鏡頭沒有真實深度，只有血條與彈道加少許視差做出立體感；
+// 準心不加視差，確保看到的瞄準點就是判定點。
+function drawEye(x, y, w, h, side, t) {
+  const cx = x + w / 2 - side * settings.ipd * w, cy = y + h / 2, u = Math.min(w, h) / 100;
+  const VW = video.videoWidth || 1280, VH = video.videoHeight || 720;
+  const s = Math.max(w / VW, h / VH) * settings.zoom, ox = cx - VW * s / 2, oy = cy - VH * s / 2;
+  const map = p => ({ x: ox + p.x * s, y: oy + p.y * s });
+  ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+  ctx.fillStyle = '#000'; ctx.fillRect(x, y, w, h);
+  if (video.readyState >= 2) ctx.drawImage(video, ox, oy, VW * s, VH * s);
+
+  const foe = foeNow(), own = vision.own;
+  if (settings.bones) {
+    if (foe) {
+      bones(foe.p, POSE_LINES, map, '#ffd34d', u);
+      const c = map(foe.head); ctx.beginPath(); ctx.arc(c.x, c.y, foe.head.r * s, 0, 7);
+      foe.torso.forEach((p, i) => { const q = map(p); i ? ctx.lineTo(q.x, q.y) : ctx.moveTo(q.x, q.y); }); ctx.closePath();
+      ctx.strokeStyle = 'rgba(255,77,77,.8)'; ctx.lineWidth = u * .5; ctx.stroke();
+    }
+    if (own) bones(own.p, HAND_LINES, map, '#5fd3ff', u);
+  }
+  if (foe && game.phase !== 'over') hpBar3D(map(foe.top), clamp(foe.size * s * 1.3, u * 22, u * 46), game.foe, u, side);
+  drawShot(map, s, u, side, t);
+  if (game.phase !== 'over') { crosshair(cx, cy, u, s * VH, t, foe, VW, VH); hud(cx, cy, u, t); }
+  overlay(cx, cy, u, w, h, x, y, t);
+  // 受擊紅光
+  const hurt = 1 - (t - fx.hurt) / 650;
+  if (hurt > 0) {
+    const gr = ctx.createRadialGradient(cx, cy, u * 12, cx, cy, Math.max(w, h) * .6);
+    gr.addColorStop(0, `rgba(255,20,20,${.28 * hurt})`); gr.addColorStop(1, `rgba(255,0,0,${.95 * hurt})`);
+    ctx.fillStyle = gr; ctx.fillRect(x, y, w, h);
+  }
+  ctx.restore();
+}
+function bones(p, lines, map, color, u) {
+  const q = p.map(map), ok = i => p[i].v === undefined || p[i].v > .4;
+  ctx.strokeStyle = color; ctx.lineWidth = Math.max(1.5, u * .7); ctx.beginPath();
+  for (const [a, b] of lines) if (ok(a) && ok(b)) { ctx.moveTo(q[a].x, q[a].y); ctx.lineTo(q[b].x, q[b].y); }
+  ctx.stroke(); ctx.fillStyle = '#fff';
+  for (const i of new Set(lines.flat())) if (ok(i)) ctx.fillRect(q[i].x - u * .6, q[i].y - u * .6, u * 1.2, u * 1.2);
+}
+function text(str, x, y, size, color = C.ink, align = 'center', weight = 700) {
+  ctx.font = `${weight} ${size}px ${FONT}`; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.lineWidth = size * .2; ctx.lineJoin = 'round'; ctx.strokeStyle = 'rgba(8,12,15,.75)';
+  ctx.strokeText(str, x, y); ctx.fillStyle = color; ctx.fillText(str, x, y);
+}
+function hpBar3D(p, w, hp, u, side) {
+  const h = u * 4.2, d = u * 1.6, x = p.x - w / 2 - side * u * .5, y = Math.max(p.y - h - u * 3, u * 11), k = hp / MAX_HP;
+  const col = k > .5 ? ['#5fd38d', '#8ff0b5', '#328a57'] : k > .25 ? ['#ffb52f', '#ffd98c', '#a86e0c'] : ['#ff4d4d', '#ff9a94', '#a02222'];
+  const box = (bx, bw, [front, top, sideC]) => {
+    if (bw <= 0) return;
+    ctx.fillStyle = front; ctx.fillRect(bx, y, bw, h);
+    ctx.fillStyle = top; quad(bx, y, bx + d, y - d, bx + bw + d, y - d, bx + bw, y);
+    ctx.fillStyle = sideC; quad(bx + bw, y, bx + bw + d, y - d, bx + bw + d, y + h - d, bx + bw, y + h);
+  };
+  box(x, w, ['#222c34', '#46545f', '#151c21']); box(x, w * k, col);
+  text(`HP ${hp}`, x + w / 2, y - d - u * 3.4, u * 5);
+}
+function quad(...a) { ctx.beginPath(); ctx.moveTo(a[0], a[1]); for (let i = 2; i < a.length; i += 2) ctx.lineTo(a[i], a[i + 1]); ctx.fill(); }
+
+function crosshair(cx, cy, u, H, t, foe, VW, VH) {
+  const w = WEAPONS[game.weapon], onTarget = hitTest(foe, { x: VW / 2, y: VH / 2 }, w.tolerance * VH);
+  ctx.strokeStyle = onTarget ? C.foe : C.ink; ctx.lineWidth = u * .6; ctx.beginPath();
+  const gap = u * 2, len = u * 4;
+  for (const [a, b] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { ctx.moveTo(cx + a * gap, cy + b * gap); ctx.lineTo(cx + a * (gap + len), cy + b * (gap + len)); }
+  ctx.stroke(); ctx.fillStyle = ctx.strokeStyle; ctx.fillRect(cx - u * .4, cy - u * .4, u * .8, u * .8);
+  if (w.spread) { ctx.globalAlpha = .7; ctx.beginPath(); ctx.arc(cx, cy, w.spread * H, 0, 7); ctx.stroke(); ctx.globalAlpha = 1; }
+  const cd = (t - game.lastShot) / w.cooldown;                      // 冷卻圓弧
+  if (cd < 1) { ctx.strokeStyle = C.hot; ctx.lineWidth = u; ctx.beginPath(); ctx.arc(cx, cy, u * 9, -Math.PI / 2, -Math.PI / 2 + cd * Math.PI * 2); ctx.stroke(); }
+  const hk = 1 - (t - fx.hit) / 600;
+  if (hk > 0) {
+    ctx.globalAlpha = hk; ctx.strokeStyle = C.foe; ctx.lineWidth = u * 1.1; ctx.beginPath();
+    for (const [a, b] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) { ctx.moveTo(cx + a * u * 4, cy + b * u * 4); ctx.lineTo(cx + a * u * 8, cy + b * u * 8); }
+    ctx.stroke(); text(fx.hitText, cx, cy - u * (13 + (1 - hk) * 6), u * 6, '#ffd34d'); ctx.globalAlpha = 1;
+  }
+}
+function drawShot(map, s, u, side, t) {
+  const f = fx.shot; if (!f) return;
+  const k = 1 - (t - f.t) / 180, from = map(f.from); from.x -= side * u;
+  if (k > 0) {
+    ctx.globalAlpha = k; ctx.strokeStyle = '#ffe08a'; ctx.lineWidth = u * (f.weapon === 'pistol' ? 1 : .5); ctx.beginPath();
+    for (const q of f.shots) { const p = map(q); ctx.moveTo(from.x, from.y); ctx.lineTo(p.x, p.y); } ctx.stroke();
+    const r = u * (f.weapon === 'pistol' ? 7 : 12) * k, gr = ctx.createRadialGradient(from.x, from.y, 0, from.x, from.y, r);
+    gr.addColorStop(0, '#fff'); gr.addColorStop(.4, '#ffd34d'); gr.addColorStop(1, 'rgba(255,122,47,0)');
+    ctx.fillStyle = gr; ctx.fillRect(from.x - r, from.y - r, r * 2, r * 2); ctx.globalAlpha = 1;
+  }
+  const m = 1 - (t - f.t) / 700;
+  if (m > 0) { ctx.globalAlpha = m; for (const q of f.shots) { const p = map(q); ctx.fillStyle = q.hit ? C.foe : '#dfe6ea'; ctx.beginPath(); ctx.arc(p.x, p.y, u * .9, 0, 7); ctx.fill(); } ctx.globalAlpha = 1; }
+}
+// HUD 收在畫面中央約 75% 範圍，避開 VR 鏡片邊緣
+function hud(cx, cy, u, t) {
+  const y = cy + u * 35, w = u * 56, h = u * 4.5, k = game.me / MAX_HP;
+  ctx.fillStyle = C.dark; ctx.fillRect(cx - w / 2, y, w, h);
+  ctx.fillStyle = k > .3 ? C.me : C.foe; ctx.fillRect(cx - w / 2, y, w * k, h);
+  text(`我 ${game.me}`, cx - w / 2, y - u * 4, u * 5, C.ink, 'left');
+  const wp = WEAPONS[game.weapon];
+  text(`${wp.name} ${wp.dmg}`, cx + w / 2, y - u * 4, u * 5, t - game.lastShot < wp.cooldown ? '#a3b0b8' : C.hot, 'right');
+  const msg = { idle: '', loading: 'AI 模型載入中（約 20 MB）…', error: 'AI 模型載入失敗，請檢查網路後重新整理' }[vision.status]
+    ?? (game.notice || (game.phase === 'playing' && !foeNow() ? '畫面中找不到對手' : ''));
+  if (msg) text(msg, cx, cy - u * 30, u * 4.2, '#ffd34d');
+  if (settings.bones) {
+    const f = vision.own?.f;
+    const a = `${vision.delegate} 人形${vision.ms.pose.toFixed(0)}ms 手${vision.ms.hand.toFixed(0)}ms` + (game.connected ? ` 延遲${net.rtt}ms` : '');
+    text(a, cx, y + u * 7, u * 3, '#a3b0b8', 'center', 500);
+    if (f) text(`${f.one ? '比1' : f.four ? (g.five ? '比5' : '比4') : '其他'}　拇指 ${f.thumb.toFixed(2)}　仰角 ${f.pitch.toFixed(0)}°`, cx, y + u * 10.5, u * 3, '#5fd3ff', 'center', 500);
+  }
+}
+function button(label, cx, cy, u, progress) {
+  const w = u * 42, h = u * 12, x = cx - w / 2, y = cy - h / 2;
+  ctx.fillStyle = '#7a3511'; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = C.hot; ctx.fillRect(x, y, progress ? w * progress : w, h);
+  text(label, cx, cy, u * 6); btnRects.push([x, y, w, h]);
+}
+function overlay(cx, cy, u, w, h, x, y, t) {
+  const p = game.phase, age = t - game.phaseAt;
+  if (p === 'countdown') return text(String(Math.max(1, 3 - Math.floor(age / 1000))), cx, cy - u * 18, u * 22, '#ffd34d');
+  if (p === 'playing' && age < 700) return text('開戰！', cx, cy - u * 18, u * 14, '#ffd34d');
+  if (p === 'over') {
+    ctx.fillStyle = game.won ? 'rgba(12,40,26,.82)' : 'rgba(48,10,10,.84)'; ctx.fillRect(x, y, w, h);
+    text(game.won ? 'VICTORY' : 'DEFEAT', cx, cy - u * 20, u * 15, game.won ? '#8ff0b5' : '#ff9a94', 'center', 800);
+    text(game.won ? '你贏了' : '你被擊倒了', cx, cy - u * 7, u * 6);
+  }
+  if ((p === 'ready' || p === 'over') && (game.mode === 'solo' || game.connected)) {
+    const by = cy + u * (p === 'over' ? 9 : 19);
+    if (game.ready) text(p === 'over' ? '等待對手也按再玩一次…' : '等待對手準備…', cx, by, u * 5);
+    else {
+      button(p === 'over' ? '再玩一次' : '準備開始', cx, by, u, holdProgress());
+      if (p === 'over') {
+        text('按按鈕，或比 5 維持 1.5 秒', cx, by + u * 11, u * 4, C.ink, 'center', 500);
+        if (game.foeReady && game.mode !== 'solo') text('對手想再玩一次', cx, by + u * 18, u * 4.5, '#ffd34d');
+      } else text('按按鈕，或比 5 維持 1.5 秒', cx, by - u * 9.5, u * 4, C.ink, 'center', 500);
+    }
+  }
+}
+
+/* ───────────────────────── 10. Audio ───────────────────────── */
+let ac = null, noiseBuf = null;
+function unlockAudio() {
+  const A = window.AudioContext || window.webkitAudioContext; if (!A) return;
+  if (!ac) {
+    ac = new A(); noiseBuf = ac.createBuffer(1, ac.sampleRate * .6, ac.sampleRate);
+    const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  }
+  ac.resume();
+}
+function sound(kind) {
+  if (!ac || !settings.sound) return;
+  const t = ac.currentTime;
+  const env = (vol, len, at = t) => { const n = ac.createGain(); n.gain.setValueAtTime(vol, at); n.gain.exponentialRampToValueAtTime(.001, at + len); n.connect(ac.destination); return n; };
+  const noise = (freq, vol, len) => { const s = ac.createBufferSource(), f = ac.createBiquadFilter(); s.buffer = noiseBuf; f.type = 'lowpass'; f.frequency.value = freq; s.connect(f).connect(env(vol, len)); s.start(t); s.stop(t + len); };
+  const tone = (a, b, vol, len, type = 'sine', at = t) => { const o = ac.createOscillator(); o.type = type; o.frequency.setValueAtTime(a, at); o.frequency.exponentialRampToValueAtTime(b, at + len); o.connect(env(vol, len, at)); o.start(at); o.stop(at + len); };
+  ({ pistol() { noise(3500, .6, .16); tone(320, 60, .5, .12, 'square'); },
+     shotgun() { noise(1400, 1, .45); tone(140, 35, .8, .3); },
+     hit() { tone(1300, 900, .3, .09, 'triangle', t + .05); },
+     hurt() { tone(170, 50, .8, .3, 'sawtooth'); },
+     switch() { tone(500, 850, .15, .08, 'square'); },
+     join() { tone(440, 440, .2, .12); tone(660, 660, .2, .2, 'sine', t + .12); },
+     win() { [523, 659, 784, 1046].forEach((f, i) => tone(f, f, .25, .3, 'triangle', t + i * .13)); },
+     lose() { [392, 330, 262, 196].forEach((f, i) => tone(f, f * .97, .25, .35, 'triangle', t + i * .18)); } })[kind]?.();
+}
+
+/* ───────────────────────── 11. UI + 主迴圈 ───────────────────────── */
+function goFullscreen() {   // iPhone Safari 不支援網頁全螢幕，失敗時略過即可
+  const el = document.documentElement, fn = el.requestFullscreen || el.webkitRequestFullscreen;
+  try { return Promise.resolve(fn?.call(el)).then(() => settings.vr && screen.orientation?.lock?.('landscape')).catch(() => {}); } catch {}
+}
+let wake = null;
+async function keepAwake() { try { wake = await navigator.wakeLock?.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || game.phase === 'lobby') return;
+  keepAwake(); ac?.resume(); video.play().catch(() => {});
+});
+
+let busy = false;
+async function enter(mode) {
+  if (busy) return;
+  const code = $('room').value.trim();
+  if (mode === 'guest' && !/^\d{4}$/.test(code)) { $('err').textContent = '請輸入 4 位數房號。'; return; }
+  busy = true; $('err').textContent = '啟動中，請允許使用相機…';
+  document.querySelectorAll('.acts button').forEach(b => b.disabled = true);
+  unlockAudio(); goFullscreen();     // 兩者都必須在點擊當下呼叫
+  try {
+    await startCamera(); loadVision(); keepAwake();
+    game.mode = mode; game.round = 0; game.connected = false; game.notice = '';
+    if (mode === 'host') { $('err').textContent = '建立房間中…'; await hostRoom(); $('code').textContent = net.code; }
+    if (mode === 'guest') { $('err').textContent = '連線中…'; await joinRoom(code); game.notice ||= '正在連線到房間 ' + code; }
+    if (mode !== 'solo') net.timer = setInterval(netTick, 1000);
+    if (!game.connected) toReady();
+    $('wait').hidden = mode !== 'host' || game.connected; $('lobby').hidden = true; $('bar').hidden = false; $('err').textContent = '';
+    $('bHurt').hidden = mode !== 'solo'; wakeBar();
+  } catch (e) { console.error(e); leave(); $('err').textContent = e.message; }
+  busy = false; document.querySelectorAll('.acts button').forEach(b => b.disabled = false);
+}
+function leave() {
+  send({ t: 'bye' }); clearInterval(net.timer);
+  const p = net.peer; net.peer = null; net.conn = null; setTimeout(() => p?.destroy(), 200);
+  stopCamera(); wake?.release().catch(() => {}); wake = null;
+  game.connected = false; game.mode = null; vision.foe = vision.own = null; setPhase('lobby');
+  $('lobby').hidden = false; for (const i of ['bar', 'wait', 'settings']) $(i).hidden = true;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+let quiet = 0;
+function wakeBar() { $('bar').classList.remove('quiet'); clearTimeout(quiet); quiet = setTimeout(() => $('bar').classList.add('quiet'), 4000); }
+function syncUI() {
+  $('bVR').textContent = settings.vr ? '單眼畫面' : 'VR 雙眼';
+  $('sZoom').value = settings.zoom; $('sIpd').value = settings.ipd; $('sSens').value = settings.sens;
+  $('sBones').checked = settings.bones; $('sSound').checked = settings.sound;
+}
+$('bHost').onclick = () => enter('host');
+$('bJoin').onclick = () => enter('guest');
+$('bSolo').onclick = () => enter('solo');
+$('room').onkeydown = e => { if (e.key === 'Enter') enter('guest'); };
+$('bVR').onclick = () => { settings.vr = !settings.vr; save(); syncUI(); wakeBar(); goFullscreen(); $('bVR').blur(); };
+$('bSet').onclick = () => { $('settings').hidden = false; };
+$('bClose').onclick = () => { $('settings').hidden = true; };
+$('bExit').onclick = leave;
+$('bShare').onclick = async () => {
+  const u = new URL(location.href); u.searchParams.set('room', net.code);
+  try { if (navigator.share) await navigator.share({ title: 'AR 對決', url: u.href }); else { await navigator.clipboard.writeText(u.href); $('bShare').textContent = '已複製連結'; } }
+  catch (e) { if (e.name !== 'AbortError') $('waitMsg').textContent = u.href; }
+};
+for (const [id, key] of [['sZoom', 'zoom'], ['sIpd', 'ipd'], ['sSens', 'sens']]) $(id).oninput = e => { settings[key] = +e.target.value; save(); };
+for (const [id, key] of [['sBones', 'bones'], ['sSound', 'sound']]) $(id).onchange = e => { settings[key] = e.target.checked; save(); };
+$('sCam').onchange = async e => { settings.cam = e.target.value; save(); try { await startCamera(); vision.lastTime = -1; } catch (x) { game.notice = x.message; } };
+$('bHurt').onclick = () => { if (game.phase === 'playing') { game.me = Math.max(0, game.me - 15); takeHit(); if (!game.me) finish(false); } else takeHit(); };
+
+// 點按鈕＝準備／再玩一次；點畫面其他地方＝開槍（備援，也適用眼鏡上的觸控按鍵）
+canvas.addEventListener('pointerdown', e => {
+  wakeBar();
+  const kx = canvas.width / innerWidth, ky = canvas.height / innerHeight, x = e.clientX * kx, y = e.clientY * ky;
+  if (btnRects.some(([a, b, w, h]) => x >= a && x <= a + w && y >= b && y <= b + h)) setReady(); else fire('tap');
+});
+addEventListener('keydown', e => {      // 電腦測試：空白鍵開槍、1 / 5 換槍、Enter 準備、V 切換 VR
+  if (game.phase === 'lobby' || e.repeat || /INPUT|SELECT|BUTTON/.test(e.target.tagName)) return;
+  if (e.key === ' ') fire('key'); if (e.key === '1') game.weapon = 'pistol'; if (e.key === '5') game.weapon = 'shotgun';
+  if (e.key === 'Enter') setReady(); if (e.key === 'v') $('bVR').click();
+});
+addEventListener('pagehide', () => send({ t: 'bye' }));
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (game.phase === 'lobby') return;
+  const t = now();
+  if (game.phase === 'countdown' && t - game.phaseAt > 3000) setPhase('playing');
+  try { stepVision(t); render(now()); } catch (e) { console.error(e); }
+  $('rotate').hidden = !(settings.vr && innerHeight > innerWidth);
+}
+if (/^\d{4}$/.test(params.get('room') || '')) $('room').value = params.get('room');
+syncUI(); loop();
+window.__duel = { game, vision, net, g, settings, fx, handFeatures, gestureStep, fire };   // 主控台除錯用
+</script>
+</body>
+</html>
