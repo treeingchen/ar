@@ -17,6 +17,7 @@
   ├─ 4. Vision    MediaPipe Pose + Hand，兩個模型輪流推論
   ├─ 5. Gesture   手部 21 點 → 比 3 / 比 5 換槍 / 比槍手勢 / 扣扳機 / 手腕上抬 / 手指瞄準點
   │     └ 5b. Card  ArUco 圖卡瞄準：偵測四角 → 立體姿態 → 槍口方向；拇指蓋住格紋＝扣扳機
+  │     └ 5c. Skill 虛式・茈：單指集藍 → 兩指紅藍 → 併攏融合 → 收指再張開發射
   ├─ 6. Combat    開火、命中判定（手指瞄準點對 Pose 頭部圓與軀幹多邊形）
   ├─ 7. Net       PeerJS DataConnection；各自管理自己的血量，被打的人扣血並回報
   ├─ 8. Flow      lobby → ready → countdown → playing → over（斷線時 offline）
@@ -58,7 +59,7 @@
   .menu p{margin:0;font-size:15px}
   .menu em{font-style:normal;color:var(--foe);font-weight:700}
   .moves{list-style:none;margin:0;padding:0;display:grid;gap:1px;font-size:14px;color:var(--dim)}
-  .moves li{display:grid;grid-template-columns:52px 1fr;align-items:baseline}
+  .moves li{display:grid;grid-template-columns:72px 1fr;align-items:baseline}
   .moves b{color:var(--glow)}
   .acts{display:grid;gap:6px}
   .acts button{text-align:left;font-size:17px}
@@ -115,9 +116,12 @@
   <label>瞄準穩定度（越大越不抖，但反應較慢）<input id="sStab" type="range" min="0.3" max="3" step="0.1"></label>
   <label>瞄準移動幅度（標記跑太遠就調小）<input id="sAim" type="range" min="0.4" max="1.8" step="0.05"></label>
   <label>鏡頭視角校正（轉頭時彈孔會滑動才調）<input id="sFocal" type="range" min="0.4" max="1.2" step="0.01"></label>
-  <label class="row"><input id="sBones" type="checkbox">顯示 AI 骨架與手勢數值</label>
+  <label>茈：兩指張開閾值 <output id="oOpen"></output><input id="sOpen" type="range" min="0.05" max="0.14" step="0.005"></label>
+  <label>茈：兩指併攏閾值 <output id="oClose"></output><input id="sClose" type="range" min="0.02" max="0.08" step="0.005"></label>
+  <label class="row"><input id="sBones" type="checkbox">顯示 AI 骨架、手勢狀態與血量數值</label>
   <label class="row"><input id="sSound" type="checkbox">音效</label>
   <button id="bHurt">測試受擊（單人練習）</button>
+  <button id="bHurt2">測試被「茈」打中（單人練習）</button>
 </div>
 
 <div id="lobby">
@@ -137,6 +141,7 @@
       <li><b>比 3</b><span>換成手槍，傷害 15</span></li>
       <li><b>比 5</b><span>換成霰彈槍，傷害 30，裝填較久</span></li>
       <li><b>比槍</b><span>瞄準，扣拇指或快速抬手腕開槍</span></li>
+      <li><b>虛式・茈</b><span>比 YA → 併攏 → 收指 → 張開，傷害 60</span></li>
     </ul>
     <div class="acts">
       <button id="bHost" class="primary">建立房間</button>
@@ -163,6 +168,14 @@ const MAX_HP = 100;
 const WEAPONS = {
   pistol:  { name: '手槍',   dmg: 15, cooldown: 450,  spread: 0,    tolerance: .028 },
   shotgun: { name: '霰彈槍', dmg: 30, cooldown: 1600, spread: .15,  tolerance: .012 },
+  purple:  { name: '虛式・茈', dmg: 60, cooldown: 5000, spread: 0,   tolerance: .10 },     // 大招，用手勢集氣發射，不占武器欄
+};
+const HIT_PAD = .06;      // 命中範圍再往外放寬（× 對手肩寬）
+const SKILL = {
+  blueHold: 300, openHold: 100, mergeTime: 500, lost: 1200,    // 各階段要維持多久、手離開畫面多久就取消 (ms)
+  curl: .76, open: .82,   // 手指伸直程度（1＝全直）：低於 curl 算收指，高於 open 算張開
+  push: 1.3,              // 收指後手變大這麼多倍，算往前推出
+  scale: .22,             // 指尖距離的換算比例；閾值在設定面板調整
 };
 const GESTURE = {
   minHandSize: .20,     // 手的外框對角線需大於畫面高度 20%，藉此排除遠處對手的手
@@ -190,14 +203,14 @@ const AIM = {
   deadZone: .006,       // 小於此距離的晃動直接忽略（× 畫面高度）
   glide: 45,            // 兩次 AI 辨識之間，標記滑向新位置的時間常數 (ms)
 };
-const HOLES = { max: 60, distance: 3, pistol: .045, shotgun: .026, videoDelay: 60 };   // 半徑（公尺，刻意放大）、影像比感測器慢多少 (ms)
+const HOLES = { max: 60, distance: 3, pistol: .045, shotgun: .026, purple: .22, videoDelay: 60 };   // 半徑（公尺，刻意放大）、影像比感測器慢多少 (ms)
 const POSE_MEMORY = 450;  // 對手短暫被自己的手擋住時，仍沿用最後位置 (ms)
 
 /* ───────────────────────── 2. State ───────────────────────── */
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const video = $('cam'), canvas = $('view'), ctx = canvas.getContext('2d', { alpha: false });
-const settings = Object.assign({ vr: false, zoom: 1, ipd: 0, sens: 1, aim: 1, aimMode: 'finger', cardDir: null, stab: 1, focal: .77, bones: true, sound: true, cam: '' },
+const settings = Object.assign({ vr: false, zoom: 1, ipd: 0, sens: 1, aim: 1, aimMode: 'finger', cardDir: null, stab: 1, focal: .77, gapOpen: .08, gapClose: .05, bones: true, sound: true, cam: '' },
   (() => { try { return JSON.parse(localStorage.arDuel || '{}'); } catch { return {}; } })());
 const save = () => { try { localStorage.arDuel = JSON.stringify(settings); } catch {} };
 
@@ -209,7 +222,7 @@ const game = {
   phaseAt: 0, weapon: 'pistol', lastShot: -1e9,
   notice: '', connected: false,
 };
-const fx = { hurt: -1e9, hit: -1e9, hitText: '', shot: null };
+const fx = { hurt: -1e9, hit: -1e9, hitText: '', hitAt: null, hurtBy: '', shot: null, purple: null };
 const now = () => performance.now();
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
@@ -271,12 +284,14 @@ async function createModels() {
   vision.hand = await mp.HandLandmarker.createFromOptions(fileset, {
     ...base('/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'), numHands: 3 });   // 對手兩隻手 + 自己一隻，少於 3 會被對手佔滿
 }
+// 圖卡模式平時每 6 次只看 1 次手（等待集氣手勢），開始集氣後改成圖卡與手輪流
+const visionTurn = n => n % 3 === 2 ? 'pose' : settings.aimMode === 'card' && n % 6 !== 4 && !(skill.state !== 'IDLE' && n % 3 === 0) ? 'card' : 'hand';
 // 每次只跑一個模型，每 2 次 Hand 跑 1 次 Pose（瞄準要跟手），避免單一畫面更新卡太久
 function stepVision(t) {
   const useCard = settings.aimMode === 'card' && card.detector;
   if ((vision.status !== 'ok' && !useCard) || t < vision.nextAt || video.readyState < 2 || video.currentTime === vision.lastTime) return;
   vision.lastTime = video.currentTime;
-  const kind = vision.status === 'ok' && vision.turn++ % 3 === 2 ? 'pose' : settings.aimMode === 'card' ? 'card' : 'hand', t0 = now();
+  const kind = vision.status === 'ok' && visionTurn(vision.turn++), t0 = now();
   try {
     if (kind === 'pose') readFoe(vision.pose.detectForVideo(video, t0), t0);
     else if (kind === 'card') { if (useCard) readCard(t0); }
@@ -327,7 +342,8 @@ function handFeatures(w) {
   const four = [i, m, r, p].every(v => v > .76);
   // 比 3：食指、中指、無名指伸直，小指收起（拇指不拘）
   const three = [i, m, r].every(v => v > .82) && p < .72 && Math.min(i, m, r) - p > .15;
-  return { one, three, four: four && !three, thumb, pitch, fingers: [i, m, r, p] };
+  const two = Math.min(i, m) > .82 && Math.max(r, p) < .76 && Math.min(i, m) - Math.max(r, p) > .12;      // 食指＋中指
+  return { one, two, three, four: four && !three, thumb, pitch, fingers: [i, m, r, p] };
 }
 function readHand(res, t) {
   const H = video.videoHeight, W = video.videoWidth;
@@ -338,13 +354,15 @@ function readHand(res, t) {
     if (s > bestSize) { bestSize = s; best = { p: xs.map((x, n) => ({ x, y: ys[n] })), world: res.worldLandmarks[k] }; }
   });
   if (!best) {
-    if (t - g.seenAt > 300) { vision.own = null; g.trackedFrom = 0; g.gripFrom = 0; g.thumbArmed = true; g.thumb.length = 0; g.cand = null; g.pitch.length = 0; g.five = false; }
+    if (t - g.seenAt > 300) { if (t - skill.firedAt > 700) skill.lock = false; vision.own = null; g.trackedFrom = 0; g.gripFrom = 0; g.thumbArmed = true; g.thumb.length = 0; g.cand = null; g.pitch.length = 0; g.five = false; }
     trackHold(t); return;
   }
   const f = handFeatures(best.world);
   g.seenAt = t; g.trackedFrom ||= t;
   vision.own = { t, p: best.p, f };
-  updateAim(aimPoint(best.p, best.world, (f.one ? 'one' : f.four ? 'four' : g.shape) === 'one' ? 'pistol' : 'shotgun', t), t);
+  skillStep(best.p, best.world, f, t);
+  if (settings.aimMode === 'card') return;            // 圖卡模式：手只用來集氣，瞄準與扳機都看圖卡
+  if (skill.state !== 'COILED') updateAim(aimPoint(best.p, best.world, (f.one || f.two || skillBusy() ? 'one' : f.four ? 'four' : g.shape) === 'one' ? 'pistol' : 'shotgun', t), t);
   gestureStep(f, t);
 }
 // 手指方向 → 畫面上的瞄準點。
@@ -412,6 +430,10 @@ function aimAt(t) {
   return { x: best.x, y: best.y };
 }
 function gestureStep(f, t) {
+  if (skillBusy()) {                          // 集氣手勢不能同時換槍或開槍
+    Object.assign(g, { cand: null, five: false, gripFrom: 0, thumbArmed: true, flickArmed: false }); g.thumb.length = g.pitch.length = 0;
+    trackHold(t); return;
+  }
   // 換槍：手勢需穩定維持一小段時間
   const cand = f.three ? 'pistol' : f.four && f.thumb > GESTURE.thumbOpen ? 'shotgun' : null;
   g.five = cand === 'shotgun';
@@ -644,6 +666,79 @@ function endZero() {
   setTimeout(() => { if (game.notice === msg) game.notice = ''; }, 3500);
 }
 
+/* ───────────────────────── 5c. Skill（虛式・茈） ─────────────────────────
+   IDLE → BLUE（單指）→ RED_AND_BLUE（兩指張開）→ MERGING（併攏）→ PURPLE_CHARGED → COILED（收指）→ 張開或前推就發射
+   dist：兩指尖的距離。用公制座標除以手掌長再乘 SKILL.scale，換算成「手占畫面約兩成時」的
+   正規化距離，所以手離鏡頭遠近、手指朝前都不影響閾值。 */
+const skill = { state: 'IDLE', at: 0, gap: 0, seen: -1e9, firedAt: -1e9, lock: false, aim: null, held: {}, pts: null, view: null, coilSize: 0, lift: { x: 0, y: 0 } };
+const skillOn = () => game.phase === 'playing' || game.phase === 'ready';
+const skillCool = () => Math.max(0, WEAPONS.purple.cooldown - (now() - skill.firedAt));
+const skillBusy = () => skill.lock || !['IDLE', 'BLUE'].includes(skill.state);     // 集氣中與剛發射完：不換槍、不開槍
+function setSkill(state, t = now()) {
+  if (state === skill.state) return;
+  skill.state = state; skill.at = t; skill.held = {};
+  if (state === 'IDLE') skill.pts = skill.view = skill.aim = null;
+  else sound({ BLUE: 'blue', RED_AND_BLUE: 'red', MERGING: 'merge', PURPLE_CHARGED: 'charged', COILED: 'coil' }[state]);
+  hum(state);
+}
+function resetSkill() { setSkill('IDLE'); skill.firedAt = -1e9; skill.lock = false; }
+function heldFor(key, on, ms, t) {
+  if (!on) { skill.held[key] = 0; return false; }
+  skill.held[key] ||= t; return t - skill.held[key] >= ms;
+}
+function skillStep(p, w, f, t) {
+  const K = SKILL, [i, m] = f.fingers, open = settings.gapOpen, close = Math.min(settings.gapClose, open - .01);
+  const gap = skill.gap = d3(w[8], w[12]) / d3(w[0], w[9]) * K.scale;
+  const size = Math.max(dist(p[0], p[9]), dist(p[0], p[5]), dist(p[0], p[17]), dist(p[5], p[17]));
+  const pair = Math.min(i, m) > .76 && !f.four && !f.three, to = s => setSkill(s, t);
+  skill.seen = t;
+  if (skill.lock && t - skill.firedAt > 700 && !f.four) skill.lock = false;      // 發射後手是張開的，要先放下才恢復比 5
+  if (!skillOn()) return setSkill('IDLE');
+  switch (skill.state) {
+    case 'IDLE':
+      if (skill.lock || skillCool() > 0) return;
+      if (heldFor('two', f.two && gap > open, K.openHold, t)) to('RED_AND_BLUE');
+      // 拇指收起的單指才是「藍」；拇指張開是比槍。拿圖卡槍時食指常常伸著，所以圖卡模式從兩指開始
+      else if (settings.aimMode !== 'card' && heldFor('one', f.one && f.thumb < GESTURE.thumbOpen && t - game.lastShot > 700, K.blueHold, t)) to('BLUE');
+      break;
+    case 'BLUE':
+      if (heldFor('two', f.two && gap > open, K.openHold, t)) to('RED_AND_BLUE');
+      else if (heldFor('off', !(f.two || (f.one && f.thumb < GESTURE.thumbOpen + .1)), 350, t)) to('IDLE');
+      break;
+    case 'RED_AND_BLUE':
+      if (pair && gap < close) to('MERGING'); else if (heldFor('off', !pair, 600, t)) to('IDLE');
+      break;
+    case 'MERGING':
+      if (pair && gap > open) to('RED_AND_BLUE'); else if (heldFor('off', !pair, 500, t)) to('IDLE');
+      else if (t - skill.at >= K.mergeTime && gap < close + .015) to('PURPLE_CHARGED');
+      break;
+    case 'PURPLE_CHARGED':
+      if (heldFor('curl', i < K.curl && m < K.curl, 50, t)) { skill.coilSize = size; to('COILED'); }
+      else if (heldFor('off', f.one, 900, t)) to('IDLE');                          // 改成比槍＝放棄集氣
+      break;
+    case 'COILED':
+      skill.coilSize = Math.min(skill.coilSize, size);
+      if (Math.min(i, m) > K.open || size > skill.coilSize * K.push) return firePurple();
+  }
+  if (skill.state === 'IDLE') return;
+  // 光球位置：指尖再往外一點；收指後留在手掌上方
+  const root = { x: (p[5].x + p[9].x) / 2, y: (p[5].y + p[9].y) / 2 }, out = (tip, base, k) => { const d = dist(p[tip], p[base]) || 1; return { x: p[tip].x + (p[tip].x - p[base].x) / d * size * k, y: p[tip].y + (p[tip].y - p[base].y) / d * size * k }; };
+  const a = out(8, 5, .2), b = out(12, 9, .2);
+  let c = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  if (skill.state === 'PURPLE_CHARGED' && pair) skill.lift = { x: (c.x - root.x) * 1.15, y: (c.y - root.y) * 1.15 };
+  if (skill.state === 'PURPLE_CHARGED' || skill.state === 'COILED') c = { x: root.x + skill.lift.x, y: root.y + skill.lift.y };
+  skill.pts = { ax: a.x, ay: a.y, bx: b.x, by: b.y, cx: c.x, cy: c.y, size };
+  // 收指會帶動手指方向，所以瞄準點在集氣完成時持續更新、收指後鎖定；圖卡模式則用圖卡
+  if (settings.aimMode === 'card' || pair && !skill.held.curl) skill.aim = aimNow();
+}
+function glideSkill(t) {       // 兩次辨識之間平滑移動；手離開畫面太久就取消
+  if (skill.state === 'IDLE') return;
+  if (!skillOn() || t - skill.seen > (skill.state === 'BLUE' ? 450 : SKILL.lost)) return setSkill('IDLE');
+  if (!skill.pts) return;
+  const v = skill.view ??= { ...skill.pts, t }, m = 1 - Math.exp(-(t - v.t) / AIM.glide);
+  for (const k in skill.pts) v[k] += (skill.pts[k] - v[k]) * m; v.t = t;
+}
+
 /* ───────────────────────── 6. Combat ───────────────────────── */
 // at：瞄準點（影像像素）。沒有手也沒有點擊位置時，退回畫面中央
 // 圖卡模式：準備、結算、斷線畫面上「瞄準按鈕開槍」等同按下它
@@ -656,7 +751,7 @@ function trigger(source, at = aimNow()) {
 function fire(source, at = aimNow()) {
   if (game.phase !== 'playing' && game.phase !== 'ready') return;   // ready 階段可試射，不扣血
   const w = WEAPONS[game.weapon], t = now();
-  if (t - game.lastShot < w.cooldown) return;
+  if (t - game.lastShot < w.cooldown || (source === 'card' && skillBusy())) return;
   game.lastShot = t;
   const W = video.videoWidth || 1280, H = video.videoHeight || 720, aim = at || { x: W / 2, y: H / 2 };
   const shots = [aim];
@@ -675,11 +770,29 @@ function fire(source, at = aimNow()) {
   sound(game.weapon);
   const missed = shots.filter(q => !q.hit);
   missed.forEach(q => addHole(q, game.weapon)); if (missed.length) sound('impact');
-  if (!part) return;
-  fx.hit = t;
-  fx.hitText = (part === 'head' ? '爆頭' : '命中') + (game.phase === 'playing' ? ' −' + w.dmg : '');
+  if (part) landHit(game.weapon, part, shots.find(q => q.hit));
+}
+// 紫球：大範圍判定。準心在對手身上，或紫球飛行路線擦過對手，都算命中
+function firePurple(at = skill.aim) {
+  if (!skillOn() || skillCool() > 0) return;
+  const t = now(), W = video.videoWidth || 1280, H = video.videoHeight || 720, v = skill.view, foe = foeNow(), tol = WEAPONS.purple.tolerance * H;
+  const from = v ? { x: v.cx, y: v.cy } : { x: W / 2, y: H * .9 }, aim = at || { x: W / 2, y: H / 2 };
+  let to = aim, part = hitTest(foe, aim, tol);
+  for (let k = .95; !part && k >= .3; k -= .05) {
+    const q = { x: from.x + (aim.x - from.x) * k, y: from.y + (aim.y - from.y) * k };
+    if (part = hitTest(foe, q, tol)) to = q;
+  }
+  setSkill('IDLE'); skill.firedAt = t; skill.lock = true;
+  fx.purple = { t, from, to, size: v?.size || H * .2, seed: Math.random() * 100 };
+  sound('purple'); navigator.vibrate?.(120);
+  if (part) landHit('purple', part, to); else addHole(to, 'purple');
+}
+// 命中：立刻顯示命中標記、音效，並扣血
+function landHit(weapon, part, p) {
+  fx.hit = now(); fx.hitAt = { x: p.x, y: p.y };
+  fx.hitText = (part === 'head' && weapon !== 'purple' ? '爆頭' : '命中') + (game.phase === 'playing' ? ' −' + WEAPONS[weapon].dmg : '');
   sound('hit');
-  if (game.phase === 'playing') dealDamage(game.weapon, part);
+  if (game.phase === 'playing') dealDamage(weapon, part);
 }
 function muzzle() {           // 光束與彈道的起點：圖卡上緣，或指尖
   if (settings.aimMode === 'card') return card.pose && now() - card.seen < AIM.memory ? onCard(card.pose, 0, -1.25) : null;
@@ -687,6 +800,7 @@ function muzzle() {           // 光束與彈道的起點：圖卡上緣，或�
 }
 function hitTest(foe, s, tol) {
   if (!foe) return null;
+  tol += foe.size * HIT_PAD;
   if (dist(s, foe.head) < foe.head.r + tol) return 'head';
   const q = foe.torso; let inside = false;
   for (let i = 0, j = 3; i < 4; j = i++) {
@@ -697,19 +811,21 @@ function hitTest(foe, s, tol) {
   }
   return inside ? 'torso' : null;
 }
-// 我打中對手：連線時只送出 HIT，血條等對手回報 HP_UPDATE 才更新
+// 我打中對手：先扣畫面上的血條並送出 HIT；對手回報 HP_UPDATE 後以對方的數字為準。
+// 每發 HIT 有編號 n，回報時帶回 ack，還沒被確認的傷害才不會在血條上彈回去
 function dealDamage(weapon, part) {
   const damage = WEAPONS[weapon].dmg;
-  if (game.mode !== 'solo') return send({ type: 'HIT', damage, weapon, part, round: game.round });
   game.foe = Math.max(0, game.foe - damage);
-  if (game.foe === 0) endRound('win');
+  if (game.mode === 'solo') { if (game.foe === 0) endRound('win'); return; }
+  const n = ++net.shots; net.pending.push({ n, damage });
+  send({ type: 'HIT', damage, weapon, part, n, round: game.round });
 }
-// 我被打中：扣自己的血、閃紅光，並回報給對手
-function takeHit(damage) {
-  fx.hurt = now(); sound('hurt'); navigator.vibrate?.([90, 40, 90]);
+// 我被打中：扣自己的血、畫面邊緣閃光（紫球為紫色）、震動，並回報給對手
+function takeHit(weapon, ack, damage = WEAPONS[weapon].dmg) {
+  fx.hurt = now(); fx.hurtBy = weapon; sound(weapon === 'purple' ? 'purpleHurt' : 'hurt'); navigator.vibrate?.(weapon === 'purple' ? [250, 60, 250] : [90, 40, 90]);
   if (!damage) return;
   game.me = Math.max(0, game.me - damage);
-  send({ type: 'HP_UPDATE', hp: game.me, round: game.round });
+  send({ type: 'HP_UPDATE', hp: game.me, ack, round: game.round });
   if (game.me === 0) { send({ type: 'GAME_OVER', round: game.round }); endRound('lose'); }
 }
 
@@ -753,14 +869,14 @@ function holeAt(h, M) {
 
 /* ───────────────────────── 7. Net (PeerJS) ─────────────────────────
    DataConnection 傳送 JSON：
-     HIT       {damage, weapon, round}  我打中對手 → 對手扣自己的血、閃紅光
-     HP_UPDATE {hp, round}              扣血後回報 → 更新攻擊方看到的頭頂血條
+     HIT       {damage, weapon, n, round}  我打中對手 → 對手扣自己的血、閃紅光
+     HP_UPDATE {hp, ack, round}         扣血後回報（ack＝哪一發） → 更新攻擊方看到的頭頂血條
      GAME_OVER {round}                  我的血量歸零 → 對手獲勝
      REMATCH   {round}                  再玩一次 → 雙方血量重置為 100，重新倒數
      READY     雙方都按「準備開始」後才開戰（預留時間把手機放進眼鏡）
      PING/PONG 延遲與斷線偵測；FULL 房間已滿；BYE 主動離開
    round 用來丟棄上一局遲到的封包。                                      */
-const net = { peer: null, conn: null, code: '', seen: 0, rtt: 0, timer: 0, lib: null, log: [] };
+const net = { peer: null, conn: null, code: '', seen: 0, rtt: 0, timer: 0, lib: null, log: [], shots: 0, pending: [] };
 const peerId = code => 'vrg-game-' + code;
 function netLog(msg) {        // 連線過程直接顯示在大廳，方便在手機上除錯
   console.info('[net]', msg);
@@ -845,10 +961,13 @@ function receive(m) {
   switch (m.type) {
     case 'HIT': {
       const w = Object.hasOwn(WEAPONS, m.weapon) && WEAPONS[m.weapon];     // 傷害以本機武器表為準
-      if (w && current && (game.phase === 'playing' || game.phase === 'countdown')) takeHit(w.dmg);
+      if (w && current && (game.phase === 'playing' || game.phase === 'countdown')) takeHit(m.weapon, m.n);
       break;
     }
-    case 'HP_UPDATE': if (current && Number.isFinite(m.hp)) game.foe = clamp(m.hp, 0, MAX_HP); break;
+    case 'HP_UPDATE': 
+      if (!current || !Number.isFinite(m.hp)) break;
+      net.pending = net.pending.filter(q => q.n > m.ack);
+      game.foe = clamp(m.hp - net.pending.reduce((a, q) => a + q.damage, 0), 0, MAX_HP); break;
     case 'GAME_OVER':
       if (!current) break;
       game.foe = 0;
@@ -867,7 +986,7 @@ function receive(m) {
 /* ───────────────────────── 8. Flow ───────────────────────── */
 function setPhase(p) { game.phase = p; game.phaseAt = now(); }
 function toReady() {
-  Object.assign(game, { ready: false, foeReady: game.mode === 'solo', me: MAX_HP, foe: MAX_HP }); setPhase('ready');
+  Object.assign(game, { ready: false, foeReady: game.mode === 'solo', me: MAX_HP, foe: MAX_HP }); net.pending = []; resetSkill(); setPhase('ready');
 }
 // 目前畫面上的主要按鈕（點擊、Enter、比 5 維持 1.5 秒都走這裡）
 const canPress = () => (game.phase === 'ready' && !game.ready) || game.phase === 'over' || game.phase === 'offline';
@@ -880,7 +999,7 @@ function press() {
 function maybeStart() { if (game.phase === 'ready' && game.ready && game.foeReady) startRound(game.round + 1); }
 function startRound(round) {
   Object.assign(game, { round, me: MAX_HP, foe: MAX_HP, result: '', lastShot: -1e9 });
-  holes.length = 0; setPhase('countdown'); sound('switch');
+  holes.length = 0; net.pending = []; fx.purple = null; resetSkill(); setPhase('countdown'); sound('switch');
 }
 function endRound(result) {
   if (game.phase === 'over') return;
@@ -893,7 +1012,7 @@ const POSE_LINES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,
 const HAND_LINES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
 const FONT = '"Share Tech Mono","Noto Sans TC","PingFang TC","Microsoft JhengHei",monospace';
 // 戰術 HUD：一種磷光綠講自己，紅色只給對手與危險，琥珀色只給提示
-const C = { line: '#8dff9e', ink: '#d6f5d9', dim: '#9dbda2', hot: '#ffc24a', foe: '#ff6a55', shade: '#07130b', dark: 'rgba(9,19,13,.72)' };
+const C = { line: '#8dff9e', ink: '#d6f5d9', dim: '#9dbda2', hot: '#ffc24a', foe: '#ff6a55', purple: '#d79bff', shade: '#07130b', dark: 'rgba(9,19,13,.72)' };
 let btnRects = [];
 
 function render(t) {
@@ -932,8 +1051,9 @@ function drawEye(x, y, w, h, side, t) {
     }
     if (own) bones(own.p, HAND_LINES, map, 'rgba(141,255,158,.8)', u);
   }
-  if (foe && !['over', 'offline'].includes(game.phase)) hpBar(map(foe.top), clamp(foe.size * s * 1.3, u * 22, u * 46), game.foe, u, side);
   drawShot(map, s, u, side, t);
+  drawSkill(map, u, side, t, x, y, w, h); drawPurple(map, s, u, side, t, x, y, w, h);      // 畫在 HUD 之前，命中標記與血量不會被閃光蓋住
+  if (foe && !['over', 'offline'].includes(game.phase)) hpBar(map(foe.top), clamp(foe.size * s * 1.3, u * 22, u * 46), game.foe, u, side);
   const late = settings.aimMode === 'card' && canPress();      // 要瞄準按鈕，標記得畫在按鈕上面
   if (!['over', 'offline'].includes(game.phase)) { if (!late) aimMarker(map, u, t, foe, VH, side); hud(cx, cy, u, t, w, h, side); }
   overlay(cx, cy, u, w, h, x, y, t);
@@ -948,11 +1068,11 @@ function drawEye(x, y, w, h, side, t) {
   if (hurt > 0) {
     ctx.save(); ctx.translate(x + w / 2, y + h / 2); ctx.scale(w / 2, h / 2);
     const gr = ctx.createRadialGradient(0, 0, .75, 0, 0, 1.4);
-    gr.addColorStop(0, 'rgba(255,106,85,0)'); gr.addColorStop(1, `rgba(255,80,60,${.45 * hurt})`);
+    const rgb = fx.hurtBy === 'purple' ? '170,60,255' : '255,80,60'; gr.addColorStop(0, `rgba(${rgb},0)`); gr.addColorStop(1, `rgba(${rgb},${(fx.hurtBy === 'purple' ? .6 : .45) * hurt})`);
     ctx.fillStyle = gr; ctx.fillRect(-1, -1, 2, 2); ctx.restore();
   }
   const warn = 1 - (t - fx.hurt) / 1300;
-  if (warn > 0 && game.phase !== 'over') { ctx.globalAlpha = Math.min(1, warn * 3); text('受到攻擊！', cx, cy + u * 19, u * 4.6, C.foe); ctx.globalAlpha = 1; }
+  if (warn > 0 && game.phase !== 'over') { ctx.globalAlpha = Math.min(1, warn * 3); fx.hurtBy === 'purple' ? text('被「茈」擊中！', side ? cx - u * 10 : cx, cy + u * 14, u * 4.6, C.purple) : text('受到攻擊！', side ? cx - u * 10 : cx, cy + u * 14, u * 4.6, C.foe); ctx.globalAlpha = 1; }
   ctx.restore();
 }
 function bones(p, lines, map, color, u) {
@@ -1012,7 +1132,7 @@ function drawHoles(map, s, t, foe, own) {
   const M = gyroNow(), reach = own ? dist(own.p[0], own.p[9]) * .3 : 0;
   for (const h of holes) {
     const q = holeAt(h, M), age = t - h.t; if (!q) continue;
-    if (hitTest(foe, q, 0) || onLimb(foe, q) || (own && own.p.some(k => dist(k, q) < reach))) continue;      // 對手或自己的手在前面時不蓋上去
+    if (hitTest(foe, q, -foe?.size * HIT_PAD) || onLimb(foe, q) || (own && own.p.some(k => dist(k, q) < reach))) continue;      // 對手或自己的手在前面時不蓋上去
     const fade = h.dir && M ? 1 : clamp((3000 - age) / 600, 0, 1); if (!fade) continue;    // 沒有陀螺儀就無法固定位置，3 秒後淡出
     const p = map(q), r = focalPx() * h.r / HOLES.distance * s * 2.1;
     ctx.save(); ctx.globalAlpha = fade; ctx.translate(p.x, p.y);
@@ -1046,7 +1166,13 @@ function beam(a, b, u, side, on, cone) {
 }
 function aimMarker(map, u, t, foe, VH, side) {
   const w = WEAPONS[game.weapon], aim = aimNow();
-  if (aim) {
+  if (skillBusy()) {                             // 集氣中：只顯示紫球會打中的範圍
+    if (['PURPLE_CHARGED', 'COILED'].includes(skill.state)) {
+      const q = skill.aim || { x: (video.videoWidth || 1280) / 2, y: VH / 2 }, p = map(q), r = WEAPONS.purple.tolerance * VH * map.s, col = hitTest(foe, q, WEAPONS.purple.tolerance * VH) ? C.foe : C.purple;
+      stroke(u * .4, col, () => { for (let i = 0; i < 4; i++) { const a = t / 700 + i * Math.PI / 2; ctx.moveTo(p.x + Math.cos(a) * r, p.y + Math.sin(a) * r); ctx.arc(p.x, p.y, r, a, a + 1); } });
+      dot(p.x, p.y, u * .6, col);
+    }
+  } else if (aim) {
     const p = map(aim), on = hitTest(foe, aim, w.tolerance * VH), r = u * (w.spread ? 2.6 : 1.8), cd = (t - game.lastShot) / w.cooldown;
     const from = muzzle();
     if (from) beam(map(from), p, u, side, on, w.spread * VH * map.s);
@@ -1057,8 +1183,8 @@ function aimMarker(map, u, t, foe, VH, side) {
     if (cd < 1) { ctx.strokeStyle = C.hot; ctx.lineWidth = u * .6; ctx.beginPath(); ctx.arc(p.x, p.y, r + u * 2.4, -Math.PI / 2, -Math.PI / 2 + cd * Math.PI * 2); ctx.stroke(); }   // 冷卻
   }
   const hk = 1 - (t - fx.hit) / 600;
-  if (hk > 0 && fx.shot) {                       // 命中記號留在實際打中的位置
-    const p = map(fx.shot.shots[0]);
+  if (hk > 0 && fx.hitAt) {                       // 命中記號留在實際打中的位置
+    const p = map(fx.hitAt);
     ctx.globalAlpha = hk; ctx.strokeStyle = C.foe; ctx.lineWidth = u * .9; ctx.beginPath();
     for (const [a, b] of [[1, 1], [1, -1], [-1, 1], [-1, -1]]) { ctx.moveTo(p.x + a * u * 2.8, p.y + b * u * 2.8); ctx.lineTo(p.x + a * u * 5, p.y + b * u * 5); }
     ctx.stroke(); text(fx.hitText, p.x, p.y - u * (9 + (1 - hk) * 6), u * 5); ctx.globalAlpha = 1;
@@ -1076,6 +1202,139 @@ function drawShot(map, s, u, side, t) {
   }
   const m = 1 - (t - f.t) / 700;
   if (m > 0) { ctx.globalAlpha = m; for (const q of f.shots) if (q.hit) { const p = map(q); ctx.fillStyle = C.foe; ctx.beginPath(); ctx.arc(p.x, p.y, u * .9, 0, 7); ctx.fill(); } ctx.globalAlpha = 1; }
+}
+/* 虛式・茈的畫面。光暈先畫成貼圖再以加亮方式疊上，手機才跑得動 */
+const GLOW = Object.fromEntries([['blue', '40,110,255'], ['red', '255,40,50'], ['purple', '176,60,255']].map(([k, rgb]) => {
+  const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d'), gr = x.createRadialGradient(128, 128, 0, 128, 128, 128);
+  for (const [at, col] of [[0, 'rgba(255,255,255,1)'], [.1, 'rgba(255,255,255,.95)'], [.2, `rgba(${rgb},1)`], [.42, `rgba(${rgb},.5)`], [.7, `rgba(${rgb},.13)`], [1, `rgba(${rgb},0)`]]) gr.addColorStop(at, col);
+  x.fillStyle = gr; x.fillRect(0, 0, 256, 256); return [k, c];
+}));
+const rnd = n => { const v = Math.sin(n * 127.1) * 43758.5453; return v - Math.floor(v); };      // 固定亂數：左右眼看到同一個圖案
+const glow = (kind, x, y, r) => ctx.drawImage(GLOW[kind], x - r, y - r, r * 2, r * 2);
+const HALO = Object.fromEntries([['blue', '0,40,190'], ['red', '190,0,20'], ['purple', '92,0,190']].map(([k, rgb]) => {      // 墊在下面的深色底：白牆前加亮會變成全白，先壓暗才看得到顏色
+  const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d'), gr = x.createRadialGradient(64, 64, 0, 64, 64, 64);
+  gr.addColorStop(0, `rgba(${rgb},.95)`); gr.addColorStop(.45, `rgba(${rgb},.6)`); gr.addColorStop(1, `rgba(${rgb},0)`); x.fillStyle = gr; x.fillRect(0, 0, 128, 128); return [k, c];
+}));
+function halo(kind, x, y, r) { const m = ctx.globalCompositeOperation; ctx.globalCompositeOperation = 'source-over'; ctx.drawImage(HALO[kind], x - r, y - r, r * 2, r * 2); ctx.globalCompositeOperation = m; }
+function bolt(x0, y0, x1, y1, amp, seed, width, color) {      // 閃電：深色邊由光暈代替，外粗內白兩層
+  const n = 9, nx = y0 - y1, ny = x1 - x0, d = Math.hypot(nx, ny) || 1;
+  for (const [w, c] of [[width * 3, color], [width, '#fff']]) {
+    ctx.strokeStyle = c; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(x0, y0);
+    for (let i = 1; i < n; i++) { const k = i / n, o = (rnd(seed + i) - .5) * 2 * amp * Math.sin(k * Math.PI); ctx.lineTo(x0 + (x1 - x0) * k + nx / d * o, y0 + (y1 - y0) * k + ny / d * o); }
+    ctx.lineTo(x1, y1); ctx.stroke();
+  }
+}
+function jagRing(x, y, r, amp, seed, width, color) {
+  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath();
+  for (let i = 0; i <= 48; i++) { const a = i / 48 * Math.PI * 2, q = r + (rnd(seed + i % 48) - .5) * amp; ctx.lineTo(x + Math.cos(a) * q, y + Math.sin(a) * q); }
+  ctx.stroke();
+}
+function motes(x, y, r, n, t, colors, seed = 0) {             // 被吸進光球的粒子，拖著短尾巴
+  for (let i = 0; i < n; i++) {
+    const life = 500 + rnd(i + seed) * 500, k = ((t + rnd(i * 3 + seed) * life) % life) / life, a = rnd(i * 7 + seed) * 6.283 + k * 2.2, d = r * (2.4 * (1 - k) + .25), d2 = d + r * .32 * (1 - k * .5);
+    ctx.globalAlpha = Math.sin(k * Math.PI); ctx.strokeStyle = colors[i % colors.length]; ctx.lineWidth = r * .055 * (1 + rnd(i));
+    ctx.beginPath(); ctx.moveTo(x + Math.cos(a) * d, y + Math.sin(a) * d); ctx.lineTo(x + Math.cos(a - .16) * d2, y + Math.sin(a - .16) * d2); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+function orb(kind, x, y, r, t, tint, seed) {                  // 紅／藍光球：光暈脈動、雙橢圓軌道、小閃電
+  const pulse = 1 + Math.sin(t / 70 + seed) * .07;
+  halo(kind, x, y, r * 2.3); glow(kind, x, y, r * 1.5 * pulse);
+  ctx.strokeStyle = tint; ctx.lineWidth = r * .06; ctx.globalAlpha = .85;
+  for (const s of [1, -1]) { ctx.beginPath(); ctx.ellipse(x, y, r * 1.15, r * .36, t / 260 * s + seed, 0, 5); ctx.stroke(); }
+  ctx.globalAlpha = 1;
+  const f = Math.floor(t / 60);
+  for (let i = 0; i < 2; i++) { const a = rnd(f + i * 9 + seed) * 6.283; bolt(x, y, x + Math.cos(a) * r * 1.3, y + Math.sin(a) * r * 1.3, r * .3, f + i * 20 + seed, r * .03, tint); }
+}
+function drawSkill(map, u, side, t, x, y, w, h) {
+  const v = skill.view, st = skill.state; if (!v || st === 'IDLE') return;
+  const age = t - skill.at, at = (px, py) => { const q = map({ x: px, y: py }); return { x: q.x - side * u, y: q.y }; };
+  const a = at(v.ax, v.ay), b = at(v.bx, v.by), c = at(v.cx, v.cy), S = clamp(v.size * map.s, u * 9, u * 34), grow = 1 - (1 - clamp(age / 260, 0, 1)) ** 3, f = Math.floor(t / 55);
+  ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  if (st === 'BLUE') {
+    const r = S * .3 * grow; orb('blue', a.x, a.y, r, t, '#5fa8ff', 1); motes(a.x, a.y, r, 14, t, ['#5fa8ff', '#c8e2ff']);
+  } else if (st === 'RED_AND_BLUE') {
+    const r = S * .3, rr = r * grow;
+    orb('blue', a.x, a.y, r, t, '#5fa8ff', 1); orb('red', b.x, b.y, rr, t, '#ff6a6a', 4);
+    motes(a.x, a.y, r, 10, t, ['#5fa8ff', '#c8e2ff']); motes(b.x, b.y, rr, 10, t, ['#ff5a5a', '#ffd0c8'], 50);
+    bolt(a.x, a.y, b.x, b.y, S * .16, f, S * .012, 'rgba(190,90,255,.7)');                 // 兩球互相吸引的電弧
+  } else if (st === 'MERGING') {
+    // 兩球繞著中心越轉越快、越靠越近，拖出紅藍螺旋光弧
+    const k = clamp(age / SKILL.mergeTime, 0, 1), m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, pos = q => { const R = S * .62 * (1 - q) ** .8 + S * .05, th = q * q * 17; return [R, th]; };
+    halo('purple', m.x, m.y, S * 1.25);
+    for (const [kind, col, off] of [['blue', '70,140,255', 0], ['red', '255,60,70', Math.PI]]) {
+      for (let i = 0; i < 16; i++) {
+        const q0 = Math.max(0, k - i * .028), q1 = Math.max(0, k - (i + 1) * .028), [R0, h0] = pos(q0), [R1, h1] = pos(q1);
+        ctx.strokeStyle = `rgba(${col},${.9 * (1 - i / 16)})`; ctx.lineWidth = S * .13 * (1 - i / 16) + 1;
+        ctx.beginPath(); ctx.moveTo(m.x + Math.cos(h0 + off) * R0, m.y + Math.sin(h0 + off) * R0 * .8); ctx.lineTo(m.x + Math.cos(h1 + off) * R1, m.y + Math.sin(h1 + off) * R1 * .8); ctx.stroke();
+      }
+      const [R, th] = pos(k); glow(kind, m.x + Math.cos(th + off) * R, m.y + Math.sin(th + off) * R * .8, S * .34);
+    }
+    glow('purple', m.x, m.y, S * 1.1 * k * k); motes(m.x, m.y, S * .5, 26, t * 1.4, ['#5fa8ff', '#ff5a5a', '#d58cff']);
+    for (let i = 0; i < 3; i++) { const q = rnd(f + i) * 6.283; bolt(m.x, m.y, m.x + Math.cos(q) * S * .8, m.y + Math.sin(q) * S * .8, S * .2, f + i * 11, S * .012, i % 2 ? '#ff6a6a' : '#5fa8ff'); }
+  } else {
+    const coil = st === 'COILED', shake = coil ? S * .035 : S * .012, X = c.x + (rnd(f) - .5) * shake, Y = c.y + (rnd(f + 5) - .5) * shake;
+    const r = S * .46 * (coil ? .78 : 1) * (1 + Math.sin(t / 60) * .05), burst = coil ? 1 : clamp(age / 420, 0, 1);
+    halo('purple', X, Y, r * 3.4); halo('purple', X, Y, r * 2);
+    for (let i = 0; i < 14; i++) {                            // 旋轉的細長光芒
+      const q = i / 14 * 6.283 + t / 1500, L = r * (2.1 + 1.3 * rnd(i + Math.floor(t / 110))), n = r * .07;
+      ctx.fillStyle = 'rgba(190,90,255,.32)'; ctx.beginPath(); ctx.moveTo(X - Math.sin(q) * n, Y + Math.cos(q) * n); ctx.lineTo(X + Math.cos(q) * L, Y + Math.sin(q) * L); ctx.lineTo(X + Math.sin(q) * n, Y - Math.cos(q) * n); ctx.fill();
+    }
+    glow('purple', X, Y, r * 1.9);
+    for (let i = 0; i < 3; i++) { const k = (t / 900 + i / 3) % 1; ctx.globalAlpha = (1 - k) * .9; jagRing(X, Y, r * (.9 + k * 2), r * .13, f + i * 60, r * .05, '#e2a6ff'); }      // 向外擴散的光環
+    ctx.globalAlpha = .9; ctx.lineWidth = r * .05;
+    for (let i = 0; i < 3; i++) { ctx.strokeStyle = ['#7ab0ff', '#ff7a8a', '#e9c0ff'][i]; ctx.beginPath(); ctx.ellipse(X, Y, r * 1.45, r * .4, t / 420 * (i % 2 ? -1 : 1) + i * 1.05, t / 200, t / 200 + 4.4); ctx.stroke(); }
+    ctx.globalAlpha = 1; motes(X, Y, r, coil ? 40 : 28, t * (coil ? 1.8 : 1), ['#d58cff', '#fff', '#8d7bff']);
+    for (let i = 0; i < (coil ? 6 : 4); i++) { const q = rnd(f * 3 + i) * 6.283, L = r * (1.3 + rnd(f + i) * 1.1); bolt(X, Y, X + Math.cos(q) * L, Y + Math.sin(q) * L, r * .35, f + i * 17, r * .03, '#c070ff'); }
+    ctx.fillStyle = '#fff'; ctx.beginPath(); for (let i = 0; i < 16; i++) { const q = i / 16 * 6.283 + t / 300, R = r * (i % 2 ? .26 : .5 + rnd(i + f) * .14); ctx.lineTo(X + Math.cos(q) * R, Y + Math.sin(q) * R); } ctx.fill();   // 耀眼的白色核心
+    if (burst < 1) { ctx.globalAlpha = 1 - burst; jagRing(X, Y, r * (1 + burst * 4.5), r * .2, 9, r * .16, '#fff'); glow('purple', X, Y, r * (3 + burst * 3)); ctx.globalAlpha = 1; }       // 融合完成的衝擊環
+    // 只染畫面邊緣，中央保持清楚
+    ctx.globalCompositeOperation = 'source-over'; ctx.translate(x + w / 2, y + h / 2); ctx.scale(w / 2, h / 2);
+    const gr = ctx.createRadialGradient(0, 0, .8, 0, 0, 1.4); gr.addColorStop(0, 'rgba(150,40,255,0)'); gr.addColorStop(1, `rgba(150,40,255,${coil ? .55 : .38})`); ctx.fillStyle = gr; ctx.fillRect(-1, -1, 2, 2);
+  }
+  ctx.restore();
+}
+// 發射：飛出 → 一瞬間的黑白反轉 → 紫色閃光、放射光束、電環與黑色碎片，再漸淡
+function drawPurple(map, s, u, side, t, x, y, w, h) {
+  const f = fx.purple, age = f ? t - f.t : 1e9; if (age > 1000) return;
+  const from = map(f.from), to = map(f.to), S = clamp(f.size * s, u * 9, u * 34), far = Math.hypot(w, h), fr = Math.floor(t / 45);
+  from.x -= side * u;
+  ctx.save(); ctx.lineCap = ctx.lineJoin = 'round';
+  if (age < 170) {
+    const k = (age / 170) ** 1.6, X = from.x + (to.x - from.x) * k, Y = from.y + (to.y - from.y) * k, r = S * (.75 - .4 * k);
+    if (age > 90) {
+      ctx.globalCompositeOperation = 'saturation'; ctx.fillStyle = '#808080'; ctx.fillRect(x, y, w, h);
+      ctx.globalCompositeOperation = 'difference'; ctx.fillStyle = '#fff'; ctx.fillRect(x, y, w, h);
+      ctx.globalCompositeOperation = 'overlay'; ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillRect(x, y, w, h);
+      rays(to, far, 26, f.seed, u * 1.6, 'rgba(255,255,255,.75)', .12, 1); ctx.globalCompositeOperation = 'source-over';
+      glow('purple', X, Y, r * 2.4); ctx.fillStyle = '#0a0010'; ctx.beginPath(); ctx.arc(X, Y, r * .75, 0, 7); ctx.fill(); ctx.strokeStyle = '#d9a0ff'; ctx.lineWidth = r * .14; ctx.stroke();
+    } else {
+      halo('purple', X, Y, r * 2.6); ctx.globalCompositeOperation = 'lighter';
+      for (let i = 6; i >= 0; i--) { const q = Math.max(0, k - i * .07); ctx.globalAlpha = 1 - i / 7; glow('purple', from.x + (to.x - from.x) * q, from.y + (to.y - from.y) * q, r * (2.4 - i * .2)); }
+    }
+  } else {
+    const k = clamp((age - 170) / 830, 0, 1), fade = age < 500 ? 1 : 1 - (age - 500) / 500;
+    ctx.globalAlpha = fade; ctx.fillStyle = `rgba(168,50,245,${.62 * (1 - k * .5)})`; ctx.fillRect(x, y, w, h);
+    ctx.globalCompositeOperation = 'lighter';
+    rays(to, far, 40, f.seed + fr, u * 2.2, 'rgba(214,120,255,.5)', .06 + k * .5, 1); rays(to, far, 18, f.seed + fr * 2, u, 'rgba(255,255,255,.65)', .1 + k * .6, 1);
+    glow('purple', to.x, to.y, far * (.55 - k * .35)); glow('purple', to.x, to.y, far * (.32 - k * .26));
+    const R = far * (.12 + (1 - (1 - k) ** 2) * .6);
+    jagRing(to.x, to.y, R, u * 5, fr, u * 1.7, '#c45cff'); jagRing(to.x, to.y, R, u * 5, fr, u * .6, '#fff');
+    ctx.globalCompositeOperation = 'source-over'; ctx.fillStyle = '#0d0214';
+    for (let i = 0; i < 26; i++) {
+      const a = rnd(i + f.seed) * 6.283, d = far * (.07 + (.15 + rnd(i * 5) * .55) * (1 - (1 - k) ** 2)), z = u * (1 + rnd(i * 9) * 2.4), q = a + k * 6 * (rnd(i * 2) - .5), X = to.x + Math.cos(a) * d, Y = to.y + Math.sin(a) * d + k * k * u * 12;
+      ctx.beginPath(); for (const [c, e] of [[-1, -.3], [-.2, -.7], [.9, -.35], [1, .3], [.1, .75], [-.8, .4]]) ctx.lineTo(X + (Math.cos(q) * c - Math.sin(q) * e) * z, Y + (Math.sin(q) * c + Math.cos(q) * e) * z); ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+function rays(p, far, n, seed, width, color, r0, r1) {        // 從準心向外的放射速度線，外寬內尖
+  ctx.fillStyle = color; ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const a = (i + rnd(seed + i)) / n * 6.283, c = Math.cos(a), s = Math.sin(a), d0 = far * r0 * (.8 + rnd(seed + i * 3) * .8), d1 = far * r1, q = width * (.5 + rnd(seed + i * 7) * 1.5);
+    ctx.moveTo(p.x + c * d0, p.y + s * d0); ctx.lineTo(p.x + c * d1 - s * q, p.y + s * d1 + c * q); ctx.lineTo(p.x + c * d1 + s * q, p.y + s * d1 - c * q); ctx.closePath();
+  }
+  ctx.fill();
 }
 // HUD：VR 模式收在畫面中央約 80% 範圍避開鏡片邊緣；單眼模式貼近四角
 function hud(cx, cy, u, t, w, h, side) {
@@ -1101,10 +1360,15 @@ function hud(cx, cy, u, t, w, h, side) {
   // 下方：任務字幕
   if (game.phase === 'playing' && t - game.phaseAt > 700 && t - game.phaseAt < 5000) segments([['解決 ', C.ink], ['對手', C.foe], ['。', C.ink]], side ? cx + u * 12 : cx, B - u * 2.2, u * 4.4);
   if (game.connected) text(`已連線 房號 ${net.code} ${net.rtt}ms`, R, B - u * 7, u * 2.8, C.line, 'right');
-  if (settings.bones) {
+  if (['PURPLE_CHARGED', 'COILED'].includes(skill.state)) text(skill.state === 'COILED' ? '張開手，發射！' : '收指再張開發射', side ? cx - u * 10 : cx, cy + u * 14, u * 4.2, C.purple);
+  if (settings.bones) {                          // 除錯：手勢狀態、指尖距離、雙方血量
+    const cool = skillCool();
+    text(`State: ${cool ? 'COOLDOWN ' + (cool / 1000).toFixed(1) + 's' : skill.state}`, R, B - u * 25, u * 2.8, C.purple, 'right');
+    text(`dist: ${vision.own ? skill.gap.toFixed(3) : '--'}`, R, B - u * 21.4, u * 2.8, C.purple, 'right');
+    text(`HP 我 ${game.me}｜對手 ${game.foe}`, R, B - u * 17.7, u * 2.8, C.ink, 'right');
     const f = vision.own?.f, x = R, a = `${vision.delegate} 人形${vision.ms.pose.toFixed(0)}ms ${settings.aimMode === 'card' ? '圖卡' + vision.ms.card.toFixed(0) : '手' + vision.ms.hand.toFixed(0)}ms`;
     text(a, x, B - u * 14, u * 2.8, C.ink, 'right');
-    if (f) text(`${f.one ? '比槍' : f.three ? '比3' : f.four ? (g.five ? '比5' : '比4') : '其他'} 拇指${f.thumb.toFixed(2)} 仰角${f.pitch.toFixed(0)}°`, x, B - u * 10, u * 2.8, C.dim, 'right');
+    if (f) text(`${f.one ? '比槍' : f.two ? '比2' : f.three ? '比3' : f.four ? (g.five ? '比5' : '比4') : '其他'} 拇指${f.thumb.toFixed(2)} 仰角${f.pitch.toFixed(0)}°`, x, B - u * 10, u * 2.8, C.dim, 'right');
   }
 }
 function segments(parts, cx, y, size) {
@@ -1185,7 +1449,7 @@ function overlay(cx, cy, u, w, h, x, y, t) {
 }
 // canvas 不會自動觸發網路字型下載，先把畫面用到的字載好
 function loadFonts() {
-  const src = [hud, overlay, hpBar, fire, drawEye].join('') + '手槍霰彈';
+  const src = [hud, overlay, hpBar, fire, landHit, drawEye].join('') + '手槍霰彈';
   const cjk = [...new Set(src.match(/[\u3000-\u9fff\uff00-\uffef]/g))].join('');
   document.fonts?.load('700 20px "Noto Sans TC"', cjk).catch(() => {}); document.fonts?.load('20px "Share Tech Mono"', '0123456789$').catch(() => {});
 }
@@ -1206,15 +1470,39 @@ function sound(kind) {
   const env = (vol, len, at = t) => { const n = ac.createGain(); n.gain.setValueAtTime(vol, at); n.gain.exponentialRampToValueAtTime(.001, at + len); n.connect(ac.destination); return n; };
   const noise = (freq, vol, len) => { const s = ac.createBufferSource(), f = ac.createBiquadFilter(); s.buffer = noiseBuf; f.type = 'lowpass'; f.frequency.value = freq; s.connect(f).connect(env(vol, len)); s.start(t); s.stop(t + len); };
   const tone = (a, b, vol, len, type = 'sine', at = t) => { const o = ac.createOscillator(); o.type = type; o.frequency.setValueAtTime(a, at); o.frequency.exponentialRampToValueAtTime(b, at + len); o.connect(env(vol, len, at)); o.start(at); o.stop(at + len); };
-  ({ pistol() { noise(3500, .6, .16); tone(320, 60, .5, .12, 'square'); },
-     shotgun() { noise(1400, 1, .45); tone(140, 35, .8, .3); },
+  const crack = (freq, vol, len, at) => { const s = ac.createBufferSource(), f = ac.createBiquadFilter(); s.buffer = noiseBuf; f.type = 'bandpass'; f.frequency.value = freq; f.Q.value = 1.2; s.connect(f).connect(env(vol, len, at)); s.start(at); s.stop(at + len); };
+  ({ pistol() { noise(6500, .8, .07); noise(1800, .5, .2); tone(420, 55, .6, .11, 'square'); crack(5200, .14, .05, t + .13); },        // 清脆槍響＋滑套
+     shotgun() { noise(900, 1, .55); noise(4000, .7, .14); tone(150, 30, 1, .38); crack(1900, .5, .07, t + .55); crack(2700, .55, .08, t + .74); },   // 低沉轟響＋上膛「喀嚓」
+     blue() { tone(260, 900, .22, .35); tone(520, 1800, .08, .35, 'triangle'); },
+     red() { tone(190, 700, .22, .3, 'sawtooth'); tone(900, 300, .12, .25, 'triangle'); },
+     merge() { tone(220, 1500, .22, .5, 'sawtooth'); tone(330, 2250, .14, .5, 'triangle'); crack(3000, .25, .45, t); },
+     charged() { tone(90, 45, .9, .6); [880, 1320, 1760].forEach((f, i) => tone(f, f * 1.01, .14, .7, 'sine', t + i * .04)); },
+     coil() { tone(1200, 180, .25, .22, 'sawtooth'); },
+     purple() { tone(1800, 60, .5, .22, 'sawtooth'); crack(800, 1, .5, t + .15); noise(500, 1, .6); tone(95, 24, 1, 1.3, 'sine', t + .15); tone(300, 40, .45, .8, 'square', t + .15); crack(2400, .4, .55, t + .3); },   // 尖嘯飛出＋爆炸餘震
+     purpleHurt() { noise(420, 1, .6); tone(120, 26, 1, .9); tone(700, 80, .35, .5, 'sawtooth'); },
      impact() { noise(2600, .22, .12); tone(2400, 700, .07, .16, 'triangle', t + .04); },
      hit() { tone(1300, 900, .3, .09, 'triangle', t + .05); },
      hurt() { tone(170, 50, .8, .3, 'sawtooth'); },
-     switch() { tone(500, 850, .15, .08, 'square'); },
+     switch() { crack(2200, .4, .05, t); crack(3200, .4, .06, t + .09); tone(500, 850, .1, .08, 'square'); },
      join() { tone(440, 440, .2, .12); tone(660, 660, .2, .2, 'sine', t + .12); },
      win() { [523, 659, 784, 1046].forEach((f, i) => tone(f, f, .25, .3, 'triangle', t + i * .13)); },
      lose() { noise(500, 1, .6); tone(110, 28, .9, 1.6, 'sawtooth'); tone(73, 36, .6, 2, 'sine', t + .45); } })[kind]?.();
+}
+
+// 集氣時持續的低頻嗡鳴，階段越後面越高越響
+let humNode = null;
+function hum(state) {
+  const level = { BLUE: [70, .06], RED_AND_BLUE: [95, .1], MERGING: [150, .15], PURPLE_CHARGED: [120, .17], COILED: [210, .2] }[state];
+  if (!ac || (!humNode && (!level || !settings.sound))) return;
+  const t = ac.currentTime;
+  if (!humNode) {
+    const out = ac.createGain(), low = ac.createBiquadFilter(), lfo = ac.createOscillator(), depth = ac.createGain(), osc = [1, 1.503, 2.01].map(k => { const o = ac.createOscillator(); o.type = 'sawtooth'; o.frequency.value = 60 * k; o.connect(low); o.start(); return [o, k]; });
+    low.type = 'lowpass'; low.frequency.value = 700; low.Q.value = 6; lfo.frequency.value = 9; depth.gain.value = 260; lfo.connect(depth).connect(low.frequency); lfo.start();
+    out.gain.value = 0; low.connect(out).connect(ac.destination); humNode = { out, osc, lfo };
+  }
+  const [freq, vol] = level && settings.sound ? level : [60, 0];
+  humNode.osc.forEach(([o, k]) => o.frequency.setTargetAtTime(freq * k, t, .12)); humNode.lfo.frequency.setTargetAtTime(freq / 11, t, .1);
+  humNode.out.gain.setTargetAtTime(vol, t, vol ? .08 : .04);
 }
 
 /* ───────────────────────── 11. UI + 主迴圈 ───────────────────────── */
@@ -1248,14 +1536,14 @@ async function enter(mode) {
   } catch (e) { console.error(e); if (alive()) fail(e.message); }
 }
 function showGame() {
-  toReady(); $('lobby').hidden = true; $('bar').hidden = false; $('bHurt').hidden = game.mode !== 'solo'; wakeBar();
+  toReady(); $('lobby').hidden = true; $('bar').hidden = false; $('bHurt').hidden = $('bHurt2').hidden = game.mode !== 'solo'; wakeBar();
 }
 function fail(msg) { leave(); $('err').textContent = msg; }
 function leave() {
   session++; send({ type: 'BYE' }); clearInterval(net.timer);
   const p = net.peer; net.peer = null; net.conn = null; setTimeout(() => p?.destroy(), 200);
   stopCamera(); wake?.release().catch(() => {}); wake = null;
-  game.connected = false; game.mode = null; vision.foe = vision.own = null; setPhase('lobby');
+  game.connected = false; game.mode = null; vision.foe = vision.own = null; setPhase('lobby'); resetSkill();
   $('lobby').hidden = false; $('err').textContent = ''; document.querySelector('.acts').hidden = false;
   for (const i of ['bar', 'wait', 'settings', 'rotate']) $(i).hidden = true;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -1265,6 +1553,7 @@ function wakeBar() { $('bar').classList.remove('quiet'); clearTimeout(quiet); qu
 function syncUI() {
   $('bVR').textContent = settings.vr ? '單眼畫面' : 'VR 雙眼';
   $('sZoom').value = settings.zoom; $('sIpd').value = settings.ipd; $('sSens').value = settings.sens; $('sAim').value = settings.aim; $('sStab').value = settings.stab; $('sFocal').value = settings.focal; $('sMode').value = settings.aimMode; $('cardTools').hidden = settings.aimMode !== 'card';
+  $('sOpen').value = $('oOpen').value = settings.gapOpen; $('sClose').value = $('oClose').value = settings.gapClose;
   $('sBones').checked = settings.bones; $('sSound').checked = settings.sound;
 }
 $('bHost').onclick = () => enter('host');
@@ -1280,14 +1569,14 @@ $('bShare').onclick = async () => {
   try { if (navigator.share) await navigator.share({ title: 'AR 對決', url: u.href }); else { await navigator.clipboard.writeText(u.href); $('bShare').textContent = '已複製連結'; } }
   catch (e) { if (e.name !== 'AbortError') netLog(u.href); }
 };
-for (const [id, key] of [['sZoom', 'zoom'], ['sIpd', 'ipd'], ['sSens', 'sens'], ['sAim', 'aim'], ['sStab', 'stab'], ['sFocal', 'focal']]) $(id).oninput = e => { settings[key] = +e.target.value; save(); };
+for (const [id, key] of [['sZoom', 'zoom'], ['sIpd', 'ipd'], ['sSens', 'sens'], ['sAim', 'aim'], ['sStab', 'stab'], ['sFocal', 'focal'], ['sOpen', 'gapOpen'], ['sClose', 'gapClose']]) $(id).oninput = e => { settings[key] = +e.target.value; save(); syncUI(); };
 for (const [id, key] of [['sBones', 'bones'], ['sSound', 'sound']]) $(id).onchange = e => { settings[key] = e.target.checked; save(); };
 function setMode() { aimState.t = ray.t = 0; vision.own = null; card.zero = null; if (settings.aimMode === 'card') loadCardLib(); syncUI(); }
 $('sMode').onchange = e => { settings.aimMode = e.target.value; save(); setMode(); };
 $('bZero').onclick = startZero;
 $('bZeroOff').onclick = () => { settings.cardDir = null; save(); $('bZeroOff').textContent = '已清除'; setTimeout(() => $('bZeroOff').textContent = '清除歸零', 1500); };
 $('sCam').onchange = async e => { settings.cam = e.target.value; save(); try { await startCamera(); vision.lastTime = -1; } catch (x) { game.notice = x.message; } };
-$('bHurt').onclick = () => { takeHit(game.phase === 'playing' ? 15 : 0); };
+for (const [id, weapon] of [['bHurt', 'pistol'], ['bHurt2', 'purple']]) $(id).onclick = () => takeHit(weapon, 0, game.phase === 'playing' ? undefined : 0);
 
 // 點按鈕＝準備／再玩一次；點畫面其他地方＝開槍（備援，也適用眼鏡上的觸控按鍵）
 canvas.addEventListener('pointerdown', e => {
@@ -1299,10 +1588,11 @@ canvas.addEventListener('pointerdown', e => {
     fire('tap', aimNow() || (!settings.vr && m ? { x: (x - m.ox) / m.s, y: (y - m.oy) / m.s } : null));
   }
 });
-addEventListener('keydown', e => {      // 電腦測試：空白鍵開槍、1 / 5 換槍、Enter 準備、V 切換 VR
+addEventListener('keydown', e => {      // 電腦測試：空白鍵開槍、1 / 5 換槍、9 發射紫球、Enter 準備、V 切換 VR
   if (game.phase === 'lobby' || e.repeat || /INPUT|SELECT|BUTTON/.test(e.target.tagName)) return;
   if ([' ', 'PageDown', 'PageUp', 'AudioVolumeUp'].includes(e.key)) trigger('key');     // 後三個給藍牙簡報筆／自拍鈕
   if (e.key === '1') game.weapon = 'pistol'; if (e.key === '5') game.weapon = 'shotgun';
+  if (e.key === '9') firePurple(aimNow());
   if (e.key === 'Enter') canPress() ? press() : trigger('key'); if (e.key === 'v') $('bVR').click();
 });
 addEventListener('pagehide', () => send({ type: 'BYE' }));
@@ -1316,12 +1606,12 @@ function loop() {
   if (card.zero && t > card.zero.until) endZero();
   const pressed = [...navigator.getGamepads?.() ?? []].some(p => p?.buttons.some(b => b.pressed));      // 藍牙手把任一鍵
   if (pressed && !padDown) trigger('pad'); padDown = pressed;
-  try { stepVision(t); glideAim(now()); render(now()); } catch (e) { console.error(e); }
+  try { stepVision(t); glideAim(now()); glideSkill(now()); render(now()); } catch (e) { console.error(e); }
   $('rotate').hidden = !(settings.vr && innerHeight > innerWidth);
 }
 if (/^\d{4}$/.test(params.get('room') || '')) $('room').value = params.get('room');
 setMode(); loop();
-window.__duel = { card, readCard, solvePose, cardAim, startZero, game, vision, net, g, settings, fx, handFeatures, gestureStep, fire, aimPoint, updateAim, glideAim, aimState, ray, holes, holeAt, gyroNow };   // 主控台除錯用
+window.__duel = { skill, skillStep, readHand, firePurple, GESTURE, WEAPONS, card, readCard, solvePose, cardAim, startZero, game, vision, net, g, settings, fx, handFeatures, gestureStep, fire, aimPoint, updateAim, glideAim, aimState, ray, holes, holeAt, gyroNow };   // 主控台除錯用
 </script>
 </body>
 </html>
