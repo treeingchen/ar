@@ -117,7 +117,7 @@
   <label>雙眼間距（影像重疊時調整）<input id="sIpd" type="range" min="-0.15" max="0.15" step="0.01"></label>
   <label>開槍手勢靈敏度<input id="sSens" type="range" min="0.6" max="1.5" step="0.05"></label>
   <label>瞄準方式<select id="sMode"><option value="finger">手指方向（光束延伸）</option><option value="tip">指尖準星（指尖對準對手）</option><option value="card">ArUco 圖卡（貼在玩具槍上，最準）</option></select></label>
-  <div id="cardTools" hidden><a href="aruco-card.pdf" target="_blank" rel="noopener">下載可列印的圖卡（PDF）</a><button id="bZero">圖卡歸零校正</button><button id="bZeroOff">清除歸零</button></div>
+  <div id="cardTools" hidden><p class="tip">貼一張圖卡就夠：握槍的手瞄準開槍，另一隻手比 3 或比 5 換槍。</p><a href="aruco-card.pdf" target="_blank" rel="noopener">下載可列印的圖卡（PDF）</a><button id="bZero">圖卡歸零校正</button><button id="bZeroOff">清除歸零</button></div>
   <label>瞄準穩定度（越大越不抖，但反應較慢）<input id="sStab" type="range" min="0.3" max="3" step="0.1"></label>
   <label>瞄準移動幅度（標記跑太遠就調小）<input id="sAim" type="range" min="0.4" max="1.8" step="0.05"></label>
   <label>鏡頭視角校正（轉頭時彈孔會滑動才調）<input id="sFocal" type="range" min="0.4" max="1.2" step="0.01"></label>
@@ -213,6 +213,8 @@ const CARD = {
   slope: 25,                              // 立架斜面與槍管的夾角（度）
   strip: { y0: 27.5 / 22.5, y1: 39.5 / 22.5, cols: 8, rows: 2 },     // 扳機格紋（標記正下方）
   covered: .35, clear: .62,               // 格紋對比低於 covered＝被拇指蓋住；全部高於 clear 才能再開下一槍
+  gripNear: 1.8, gripMemory: 700,         // 掌心離圖卡多近（× 標記對角線）算是握槍的手；圖卡短暫看不到時沿用多久 (ms)
+  switchHold: 400,                        // 另一隻手比 3 或比 5 要維持多久才換槍 (ms)
   rewind: 130,                            // 按下時手會晃，採用多久以前的瞄準點 (ms)
 };
 const AIM = {
@@ -305,10 +307,10 @@ async function createModels() {
   vision.pose = await mp.PoseLandmarker.createFromOptions(fileset, {
     ...base('/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task'), numPoses: 1 });
   vision.hand = await mp.HandLandmarker.createFromOptions(fileset, {
-    ...base('/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'), numHands: 3 });   // 對手兩隻手 + 自己一隻，少於 3 會被對手佔滿
+    ...base('/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'), numHands: 4 });   // 對手兩隻手 + 自己兩隻，太少會被對手佔滿
 }
-// 圖卡模式平時每 6 次只看 1 次手（等待集氣手勢），開始集氣後改成圖卡與手輪流
-const visionTurn = n => wheel.open ? (n % 5 === 4 ? 'pose' : 'hand') : n % 3 === 2 ? 'pose' : settings.aimMode === 'card' && (n % 6 !== 4 || !purpleOn()) && !(skill.state !== 'IDLE' && n % 3 === 0) ? 'card' : 'hand';
+// 圖卡模式平時每 6 次看 1 次手（換槍與集氣手勢），開始集氣後改成圖卡與手輪流；圓盤開著時也偶爾看圖卡，才知道哪隻手握著槍
+const visionTurn = n => wheel.open ? (n % 5 === 4 ? 'pose' : n % 5 === 2 && settings.aimMode === 'card' ? 'card' : 'hand') : n % 3 === 2 ? 'pose' : settings.aimMode === 'card' && n % 6 !== 4 && !(skill.state !== 'IDLE' && n % 3 === 0) ? 'card' : 'hand';
 // 每次只跑一個模型，每 2 次 Hand 跑 1 次 Pose（瞄準要跟手），避免單一畫面更新卡太久
 function stepVision(t) {
   const useCard = settings.aimMode === 'card' && card.detector;
@@ -410,6 +412,12 @@ function handFeatures(w) {
   const two = Math.min(i, m) > .82 && Math.max(r, p) < .76 && Math.min(i, m) - Math.max(r, p) > .12;      // 食指＋中指
   return { one, two, three, four: four && !three, thumb, pitch, fingers: [i, m, r, p] };
 }
+// 圖卡模式：掌心緊鄰圖卡的是握槍的手，不拿來判斷手勢
+function gripsCard(p, t) {
+  if (settings.aimMode !== 'card' || !card.corners || t - card.seen > CARD.gripMemory) return false;
+  const mid = (list, k) => list.reduce((a, q) => ({ x: a.x + q.x / k, y: a.y + q.y / k }), { x: 0, y: 0 }), c = card.corners;
+  return dist(mid([0, 5, 9, 17].map(i => p[i]), 4), mid(c, 4)) < CARD.gripNear * dist(c[0], c[2]);
+}
 function readHand(res, t) {
   const H = video.videoHeight, W = video.videoWidth;
   let best = null, bestSize = GESTURE.minHandSize * H; const big = [];
@@ -417,11 +425,11 @@ function readHand(res, t) {
     const xs = lm.map(q => q.x * W), ys = lm.map(q => q.y * H);
     const s = Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
     if (s > GESTURE.minHandSize * H) big.push({ t, p: xs.map((x, n) => ({ x, y: ys[n] })) });
-    if (s > bestSize) { bestSize = s; best = { p: xs.map((x, n) => ({ x, y: ys[n] })), world: res.worldLandmarks[k] }; }
+    if (s > bestSize && !gripsCard(xs.map((x, n) => ({ x, y: ys[n] })), t)) { bestSize = s; best = { p: xs.map((x, n) => ({ x, y: ys[n] })), world: res.worldLandmarks[k] }; }
   });
   if (big.length) vision.hands = big;
   if (!best) {
-    if (t - g.seenAt > 300) { if (t - skill.firedAt > 700) skill.lock = false; vision.own = null; g.trackedFrom = 0; g.gripFrom = 0; g.thumbArmed = true; g.thumb.length = 0; g.cand = null; g.pitch.length = 0; g.five = false; }
+    if (t - g.seenAt > 300) { if (t - skill.firedAt > 700) skill.lock = false; vision.own = null; g.trackedFrom = 0; g.gripFrom = 0; g.thumbArmed = true; g.thumb.length = 0; g.cand = null; g.pitch.length = 0; g.five = g.three = false; }
     trackHold(t); return;
   }
   const f = handFeatures(best.world);
@@ -429,7 +437,7 @@ function readHand(res, t) {
   vision.own = { t, p: best.p, f };
   if (wheel.open) return wheelStep(best.p, f, t);
   skillStep(best.p, best.world, f, t);
-  if (settings.aimMode === 'card') return;            // 圖卡模式：手只用來集氣，瞄準與扳機都看圖卡
+  if (settings.aimMode === 'card') return cardHand(f, t);      // 圖卡模式：瞄準與扳機看圖卡，空著的手只用來換槍與集氣
   if (!['COILED', 'RELEASE'].includes(skill.state)) updateAim(aimPoint(best.p, best.world, (f.one || f.two || skillBusy() ? 'one' : f.four ? 'four' : g.shape) === 'one' ? 'pistol' : 'shotgun', t), t);
   gestureStep(f, t);
 }
@@ -509,6 +517,14 @@ function steadyAim(t = now()) {
   const cur = h[i]; if (!cur) return null;
   for (let j = i; j >= 0 && cur.t - h[j].t <= SCOPE.keep; j--) if (Math.hypot(h[j].x - cur.x, h[j].y - cur.y) < SCOPE.near * H && steadyAt(h[j].t) > .9) return { x: h[j].x, y: h[j].y, k: 1 };
   return { x: cur.x, y: cur.y, k: steadyAt(cur.t) };
+}
+// 圖卡模式的換槍：空著的手比 3＝第一把，比 5＝第二把，至少連續看到兩次才算
+function cardHand(f, t) {
+  const [first, second] = settings.slots, cand = skillBusy() ? null : f.three ? first : f.four && f.thumb > GESTURE.thumbOpen ? second : null;
+  g.three = cand === first; g.five = cand === second;
+  if (cand !== g.cand) { g.cand = cand; g.candAt = t; }
+  else if (cand && cand !== game.weapon && t - g.candAt >= CARD.switchHold) { game.weapon = cand; sound('switch'); }
+  trackHold(t);
 }
 function gestureStep(f, t) {
   if (skillBusy()) {                          // 集氣手勢不能同時換槍或開槍
@@ -615,8 +631,10 @@ function readCard(t) {
   const fresh = t - card.seen > AIM.memory;
   if (fresh) card.armed = false;
   Object.assign(card, { seen: t, pose, corners });
-  const kind = settings.slots[CARD.ids[found.id]];
-  if (kind !== game.weapon) { game.weapon = kind; card.armed = false; sound('switch'); }
+  if (found.id !== card.id) {                 // 換了一張圖卡才換槍；一直是同一張時，由另一隻手的手勢決定
+    card.id = found.id; const kind = settings.slots[CARD.ids[found.id]];
+    if (kind !== game.weapon) { game.weapon = kind; card.armed = false; sound('switch'); }
+  }
   updateAim(cardAim(pose), t);
   readTrigger(pose, gray, t);
   if (card.zero) sampleZero(pose, t);
@@ -829,7 +847,7 @@ function glideSkill(t) {       // 兩次辨識之間平滑移動；手離開畫�
 const WHEEL = { r0: 9, r1: 33, fist: .66, hold: 260 };      // 內外半徑（u＝畫面短邊的 1%）、手指彎曲門檻、握拳多久算確定 (ms)
 const wheel = { open: false, step: 0, picks: [], over: -1, lock: -1, fistAt: 0, armed: false, cur: null, seen: -1e9, centers: [], flash: -1e9 };
 function openWheel() { Object.assign(wheel, { open: true, step: 0, picks: [], over: -1, lock: -1, fistAt: 0, armed: false, cur: null }); setSkill('IDLE'); aimState.t = 0; }
-function closeWheel() { wheel.open = false; Object.assign(g, { cand: null, five: false, three: false, gripFrom: 0, openFrom: 0, holdArmed: false }); }
+function closeWheel() { wheel.open = false; card.id = null; Object.assign(g, { cand: null, five: false, three: false, gripFrom: 0, openFrom: 0, holdArmed: false }); }
 const wheelSector = (dx, dy, u) => Math.hypot(dx, dy) < WHEEL.r0 * u ? -1 : Math.floor(((Math.atan2(dy, dx) + Math.PI / 2 + Math.PI / GUNS.length + Math.PI * 4) % (Math.PI * 2)) / (Math.PI * 2 / GUNS.length));      // 第一格在正上方
 function pickGun(i) {
   if (!wheel.open || !GUNS[i] || wheel.picks.includes(GUNS[i])) return;
@@ -1774,7 +1792,7 @@ function overlay(cx, cy, u, w, h, x, y, t) {
   if (p === 'ready' && game.ready) return text('等待對手準備…', cx, by, u * 5);
   button({ ready: '準備開始', over: '再玩一次', offline: '返回大廳' }[p], cx, by, u, g.holdKind === 'five' ? holdProgress() : 0);
   if (p !== 'offline') { const y2 = p === 'ready' ? cy + u * 3 : by + u * 20; text(`${WEAPONS[settings.slots[0]].name}＋${WEAPONS[settings.slots[1]].name}`, cx, y2 - u * 7.5 * (p === 'ready' ? 1 : -1), u * 3.6, C.ink); button('換槍', cx, y2, u, g.holdKind === 'three' ? holdProgress() : 0, openWheel, .72); }
-  text(settings.aimMode === 'card' ? '瞄準按鈕開槍，或點一下螢幕' : p === 'offline' ? '按按鈕，或比 5 維持 1.5 秒' : `比 5 維持 1.5 秒${p === 'ready' ? '開始' : '再玩'}，比 3 換槍`, cx, by + u * 10, u * 3.8);
+  text(settings.aimMode === 'card' ? (p === 'offline' ? '瞄準按鈕開槍，或點一下螢幕' : `瞄準按鈕開槍，或用另一隻手比 5 ${p === 'ready' ? '開始' : '再玩'}、比 3 換槍`) : p === 'offline' ? '按按鈕，或比 5 維持 1.5 秒' : `比 5 維持 1.5 秒${p === 'ready' ? '開始' : '再玩'}，比 3 換槍`, cx, by + u * 10, u * 3.8);
   if (p === 'ready' && game.foeReady && game.mode !== 'solo') text('對手已準備好', cx, by - u * 9, u * 4, C.hot);
 }
 // canvas 不會自動觸發網路字型下載，先把畫面用到的字載好
@@ -1939,7 +1957,7 @@ $('bBeep').onclick = () => {
   const list = [...GUNS, 'purple'], kind = list[beep++ % list.length];
   setTimeout(() => { sound(kind); $('bBeep').textContent = ac?.state === 'running' ? `播放中：${WEAPONS[kind].name}（再按換下一種）` : '瀏覽器還沒允許播放聲音，請再按一次'; }, 120);
 };
-function setMode() { aimState.t = ray.t = 0; vision.own = null; card.zero = null; if (settings.aimMode === 'card') loadCardLib(); syncUI(); }
+function setMode() { aimState.t = ray.t = 0; vision.own = null; card.zero = card.id = null; if (settings.aimMode === 'card') loadCardLib(); syncUI(); }
 $('sMode').onchange = e => { settings.aimMode = e.target.value; save(); setMode(); };
 $('bZero').onclick = startZero;
 $('bZeroOff').onclick = () => { settings.cardDir = null; save(); $('bZeroOff').textContent = '已清除'; setTimeout(() => $('bZeroOff').textContent = '清除歸零', 1500); };
