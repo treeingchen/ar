@@ -92,7 +92,7 @@
   #settings input[type=range]{width:100%;accent-color:var(--glow);height:28px}
   #settings input[type=checkbox]{width:22px;height:22px;accent-color:var(--glow)}
   #settings select{background:#07130b;border:1px solid var(--line);border-radius:0;padding:9px;width:100%}
-  #cardTools{display:grid;gap:8px}
+  #cardTools,#purpleTools{display:grid;gap:8px}
   a{color:var(--glow);font-weight:700}
   .menu .tip{font-size:14px;color:var(--dim)}
   #rotate{left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;pointer-events:none;width:max-content;max-width:85%}
@@ -119,8 +119,11 @@
   <label>瞄準穩定度（越大越不抖，但反應較慢）<input id="sStab" type="range" min="0.3" max="3" step="0.1"></label>
   <label>瞄準移動幅度（標記跑太遠就調小）<input id="sAim" type="range" min="0.4" max="1.8" step="0.05"></label>
   <label>鏡頭視角校正（轉頭時彈孔會滑動才調）<input id="sFocal" type="range" min="0.4" max="1.2" step="0.01"></label>
+  <label class="row"><input id="sPurple" type="checkbox">啟用虛式・茈（比 YA 集氣的大招）</label>
+  <div id="purpleTools" hidden>
   <label>茈：兩指張開閾值 <output id="oOpen"></output><input id="sOpen" type="range" min="0.05" max="0.14" step="0.005"></label>
   <label>茈：兩指併攏閾值 <output id="oClose"></output><input id="sClose" type="range" min="0.02" max="0.08" step="0.005"></label>
+  </div>
   <label class="row"><input id="sBones" type="checkbox">顯示 AI 骨架、手勢狀態與血量數值</label>
   <label class="row"><input id="sHoles" type="checkbox">顯示彈孔</label>
   <label class="row"><input id="sSound" type="checkbox">音效</label>
@@ -147,7 +150,7 @@
       <li><b>比 3</b><span>換成手槍，傷害 15</span></li>
       <li><b>比 5</b><span>換成霰彈槍，傷害 30，裝填較久</span></li>
       <li><b>比槍</b><span>瞄準，扣拇指或快速抬手腕開槍</span></li>
-      <li><b>虛式・茈</b><span>比 YA → 併攏 → 收指 → 張開，傷害 60</span></li>
+      <li><b>虛式・茈</b><span id="purpleRule"></span></li>
     </ul>
     <div class="acts">
       <button id="bHost" class="primary">建立房間</button>
@@ -222,7 +225,7 @@ const POSE_MEMORY = 450;  // 對手短暫被自己的手擋住時，仍沿用最
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const video = $('cam'), canvas = $('view'), ctx = canvas.getContext('2d', { alpha: false });
-const settings = Object.assign({ vr: false, zoom: 1, ipd: 0, sens: 1, aim: 1, aimMode: 'finger', cardDir: null, stab: 1, focal: .77, gapOpen: .08, gapClose: .05, bones: true, holes: true, sound: true, cam: '' },
+const settings = Object.assign({ vr: false, zoom: 1, ipd: 0, sens: 1, aim: 1, aimMode: 'finger', cardDir: null, stab: 1, focal: .77, gapOpen: .08, gapClose: .05, bones: true, holes: true, purple: false, sound: true, cam: '' },
   (() => { try { return JSON.parse(localStorage.arDuel || '{}'); } catch { return {}; } })());
 const save = () => { try { localStorage.arDuel = JSON.stringify(settings); } catch {} };
 
@@ -297,7 +300,7 @@ async function createModels() {
     ...base('/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'), numHands: 3 });   // 對手兩隻手 + 自己一隻，少於 3 會被對手佔滿
 }
 // 圖卡模式平時每 6 次只看 1 次手（等待集氣手勢），開始集氣後改成圖卡與手輪流
-const visionTurn = n => n % 3 === 2 ? 'pose' : settings.aimMode === 'card' && n % 6 !== 4 && !(skill.state !== 'IDLE' && n % 3 === 0) ? 'card' : 'hand';
+const visionTurn = n => n % 3 === 2 ? 'pose' : settings.aimMode === 'card' && (n % 6 !== 4 || !settings.purple) && !(skill.state !== 'IDLE' && n % 3 === 0) ? 'card' : 'hand';
 // 每次只跑一個模型，每 2 次 Hand 跑 1 次 Pose（瞄準要跟手），避免單一畫面更新卡太久
 function stepVision(t) {
   const useCard = settings.aimMode === 'card' && card.detector;
@@ -727,7 +730,7 @@ function endZero() {
    dist：兩指尖的距離。用公制座標除以手掌長再乘 SKILL.scale，換算成「手占畫面約兩成時」的
    正規化距離，所以手離鏡頭遠近、手指朝前都不影響閾值。 */
 const skill = { state: 'IDLE', at: 0, gap: 0, seen: -1e9, firedAt: -1e9, lock: false, held: {}, pts: null, view: null, coilSize: 0, lift: { x: 0, y: 0 } };
-const skillOn = () => game.phase === 'playing' || game.phase === 'ready';
+const skillOn = () => settings.purple && (game.phase === 'playing' || game.phase === 'ready');      // 設定裡的開關，預設關閉
 const skillCool = () => Math.max(0, WEAPONS.purple.cooldown - (now() - skill.firedAt));
 const skillBusy = () => skill.lock || !['IDLE', 'BLUE'].includes(skill.state);     // 集氣中與剛發射完：不換槍、不開槍
 function setSkill(state, t = now()) {
@@ -1427,7 +1430,7 @@ function hud(cx, cy, u, t, w, h, side) {
   if (['PURPLE_CHARGED', 'COILED'].includes(skill.state)) text(skill.state === 'COILED' ? '張開手，發射！' : '收指再張開發射', side ? cx - u * 10 : cx, cy + u * 14, u * 4.2, C.purple);
   if (settings.bones) {                          // 除錯：手勢狀態、指尖距離、雙方血量
     const cool = skillCool();
-    text(`State: ${cool ? 'COOLDOWN ' + (cool / 1000).toFixed(1) + 's' : skill.state}`, R, B - u * 25, u * 2.8, C.purple, 'right');
+    text(`State: ${!settings.purple ? 'OFF' : cool ? 'COOLDOWN ' + (cool / 1000).toFixed(1) + 's' : skill.state}`, R, B - u * 25, u * 2.8, C.purple, 'right');
     text(`dist: ${vision.own ? skill.gap.toFixed(3) : '--'}`, R, B - u * 21.4, u * 2.8, C.purple, 'right');
     text(`HP 我 ${game.me}｜對手 ${game.foe}`, R, B - u * 17.7, u * 2.8, C.ink, 'right');
     const f = vision.own?.f, x = R, a = `${vision.delegate} 人形${vision.ms.pose.toFixed(0)}ms ${settings.aimMode === 'card' ? '圖卡' + vision.ms.card.toFixed(0) : '手' + vision.ms.hand.toFixed(0)}ms`;
@@ -1638,7 +1641,8 @@ function syncUI() {
   $('bVR').textContent = settings.vr ? '單眼畫面' : 'VR 雙眼';
   $('sZoom').value = settings.zoom; $('sIpd').value = settings.ipd; $('sSens').value = settings.sens; $('sAim').value = settings.aim; $('sStab').value = settings.stab; $('sFocal').value = settings.focal; $('sMode').value = settings.aimMode; $('cardTools').hidden = settings.aimMode !== 'card';
   $('sOpen').value = $('oOpen').value = settings.gapOpen; $('sClose').value = $('oClose').value = settings.gapClose;
-  $('sBones').checked = settings.bones; $('sHoles').checked = settings.holes; $('sSound').checked = settings.sound;
+  $('sBones').checked = settings.bones; $('sHoles').checked = settings.holes; $('sPurple').checked = settings.purple; $('purpleTools').hidden = !settings.purple;
+  $('purpleRule').textContent = settings.purple ? '比 YA → 併攏 → 收指 → 張開，傷害 60' : '進遊戲後到「設定」開啟'; $('sSound').checked = settings.sound;
 }
 $('bHost').onclick = () => enter('host');
 $('bJoin').onclick = () => enter('guest');
@@ -1654,7 +1658,7 @@ $('bShare').onclick = async () => {
   catch (e) { if (e.name !== 'AbortError') netLog(u.href); }
 };
 for (const [id, key] of [['sZoom', 'zoom'], ['sIpd', 'ipd'], ['sSens', 'sens'], ['sAim', 'aim'], ['sStab', 'stab'], ['sFocal', 'focal'], ['sOpen', 'gapOpen'], ['sClose', 'gapClose']]) $(id).oninput = e => { settings[key] = +e.target.value; save(); syncUI(); };
-for (const [id, key] of [['sBones', 'bones'], ['sHoles', 'holes'], ['sSound', 'sound']]) $(id).onchange = e => { settings[key] = e.target.checked; save(); if (key === 'sound') hum(skill.state); };
+for (const [id, key] of [['sBones', 'bones'], ['sHoles', 'holes'], ['sPurple', 'purple'], ['sSound', 'sound']]) $(id).onchange = e => { settings[key] = e.target.checked; save(); if (key === 'sound') hum(skill.state); syncUI(); };
 let beep = 0;
 $('bBeep').onclick = () => {
   unlockAudio(); if (!settings.sound) { settings.sound = true; save(); syncUI(); }
