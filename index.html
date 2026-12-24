@@ -943,15 +943,16 @@ function drawEye(x, y, w, h, side, t) {
     ctx.strokeStyle = C.hot; ctx.lineWidth = u * .6; ctx.beginPath(); ctx.moveTo(cx - u * 9, cy); ctx.lineTo(cx + u * 9, cy); ctx.moveTo(cx, cy - u * 9); ctx.lineTo(cx, cy + u * 9); ctx.stroke();
     text(`把槍對準十字，保持不動 ${Math.max(1, Math.ceil((card.zero.until - t) / 1000))}`, cx, cy - u * 15, u * 5, C.hot);
   }
-  // 受擊紅光
+  // 受擊：只在畫面邊緣泛淡紅，中央完全不遮；文字縮小放在下方，不擋對手和血條
   const hurt = 1 - (t - fx.hurt) / 650;
   if (hurt > 0) {
-    const gr = ctx.createRadialGradient(cx, cy, u * 12, cx, cy, Math.max(w, h) * .6);
-    gr.addColorStop(0, `rgba(255,20,20,${.28 * hurt})`); gr.addColorStop(1, `rgba(255,0,0,${.95 * hurt})`);
-    ctx.fillStyle = gr; ctx.fillRect(x, y, w, h);
+    ctx.save(); ctx.translate(x + w / 2, y + h / 2); ctx.scale(w / 2, h / 2);
+    const gr = ctx.createRadialGradient(0, 0, .75, 0, 0, 1.4);
+    gr.addColorStop(0, 'rgba(255,106,85,0)'); gr.addColorStop(1, `rgba(255,80,60,${.45 * hurt})`);
+    ctx.fillStyle = gr; ctx.fillRect(-1, -1, 2, 2); ctx.restore();
   }
   const warn = 1 - (t - fx.hurt) / 1300;
-  if (warn > 0 && game.phase !== 'over') { ctx.globalAlpha = Math.min(1, warn * 3); text('受到攻擊！', cx, cy - u * 16, u * 8, '#fff'); corners(cx - u * 26, cy - u * 23, u * 52, u * 14, u * 4, u * .7, '#fff'); ctx.globalAlpha = 1; }
+  if (warn > 0 && game.phase !== 'over') { ctx.globalAlpha = Math.min(1, warn * 3); text('受到攻擊！', cx, cy + u * 19, u * 4.6, C.foe); ctx.globalAlpha = 1; }
   ctx.restore();
 }
 function bones(p, lines, map, color, u) {
