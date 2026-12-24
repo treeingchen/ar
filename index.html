@@ -90,6 +90,7 @@
   #settings label{display:grid;gap:4px;font-size:14px;color:var(--dim)}
   #settings label.row{grid-template-columns:auto 1fr;align-items:center;gap:10px;color:var(--ink)}
   #settings input[type=range]{width:100%;accent-color:var(--glow);height:28px}
+  #settings input:disabled{opacity:.5}
   #settings input[type=checkbox]{width:22px;height:22px;accent-color:var(--glow)}
   #settings select{background:#07130b;border:1px solid var(--line);border-radius:0;padding:9px;width:100%}
   #cardTools,#purpleTools{display:grid;gap:8px}
@@ -119,7 +120,7 @@
   <label>瞄準穩定度（越大越不抖，但反應較慢）<input id="sStab" type="range" min="0.3" max="3" step="0.1"></label>
   <label>瞄準移動幅度（標記跑太遠就調小）<input id="sAim" type="range" min="0.4" max="1.8" step="0.05"></label>
   <label>鏡頭視角校正（轉頭時彈孔會滑動才調）<input id="sFocal" type="range" min="0.4" max="1.2" step="0.01"></label>
-  <label class="row"><input id="sPurple" type="checkbox">啟用虛式・茈（比 YA 集氣的大招）</label>
+  <label class="row"><input id="sPurple" type="checkbox"><span id="purpleLabel"></span></label>
   <div id="purpleTools" hidden>
   <label>茈：兩指張開閾值 <output id="oOpen"></output><input id="sOpen" type="range" min="0.05" max="0.14" step="0.005"></label>
   <label>茈：兩指併攏閾值 <output id="oClose"></output><input id="sClose" type="range" min="0.02" max="0.08" step="0.005"></label>
@@ -235,7 +236,7 @@ const game = {
   round: 0, me: MAX_HP, foe: MAX_HP,
   ready: false, foeReady: false, result: '',      // result: win | lose | draw
   phaseAt: 0, weapon: 'pistol', lastShot: -1e9,
-  notice: '', connected: false,
+  notice: '', connected: false, hostPurple: false,
 };
 const fx = { hurt: -1e9, hit: -1e9, hitText: '', hitAt: null, hurtBy: '', shot: null, purple: null };
 const now = () => performance.now();
@@ -300,7 +301,7 @@ async function createModels() {
     ...base('/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'), numHands: 3 });   // 對手兩隻手 + 自己一隻，少於 3 會被對手佔滿
 }
 // 圖卡模式平時每 6 次只看 1 次手（等待集氣手勢），開始集氣後改成圖卡與手輪流
-const visionTurn = n => n % 3 === 2 ? 'pose' : settings.aimMode === 'card' && (n % 6 !== 4 || !settings.purple) && !(skill.state !== 'IDLE' && n % 3 === 0) ? 'card' : 'hand';
+const visionTurn = n => n % 3 === 2 ? 'pose' : settings.aimMode === 'card' && (n % 6 !== 4 || !purpleOn()) && !(skill.state !== 'IDLE' && n % 3 === 0) ? 'card' : 'hand';
 // 每次只跑一個模型，每 2 次 Hand 跑 1 次 Pose（瞄準要跟手），避免單一畫面更新卡太久
 function stepVision(t) {
   const useCard = settings.aimMode === 'card' && card.detector;
@@ -730,7 +731,9 @@ function endZero() {
    dist：兩指尖的距離。用公制座標除以手掌長再乘 SKILL.scale，換算成「手占畫面約兩成時」的
    正規化距離，所以手離鏡頭遠近、手指朝前都不影響閾值。 */
 const skill = { state: 'IDLE', at: 0, gap: 0, seen: -1e9, firedAt: -1e9, lock: false, held: {}, pts: null, view: null, coilSize: 0, lift: { x: 0, y: 0 } };
-const skillOn = () => settings.purple && (game.phase === 'playing' || game.phase === 'ready');      // 設定裡的開關，預設關閉
+// 虛式由開房間的人統一決定：房主與單人用自己的設定，加入的人用房主傳來的規則
+const purpleOn = () => game.mode === 'guest' ? game.hostPurple : settings.purple;
+const skillOn = () => purpleOn() && (game.phase === 'playing' || game.phase === 'ready');      // 設定裡的開關，預設關閉
 const skillCool = () => Math.max(0, WEAPONS.purple.cooldown - (now() - skill.firedAt));
 const skillBusy = () => skill.lock || !['IDLE', 'BLUE'].includes(skill.state);     // 集氣中與剛發射完：不換槍、不開槍
 function setSkill(state, t = now()) {
@@ -933,6 +936,7 @@ function holeAt(h, M) {
      HP_UPDATE {hp, ack, round}         扣血後回報（ack＝哪一發） → 更新攻擊方看到的頭頂血條
      GAME_OVER {round}                  我的血量歸零 → 對手獲勝
      REMATCH   {round}                  再玩一次 → 雙方血量重置為 100，重新倒數
+     RULES     {purple}                 房主決定是否啟用虛式（連線時與切換開關時送出）
      READY     雙方都按「準備開始」後才開戰（預留時間把手機放進眼鏡）
      PING/PONG 延遲與斷線偵測；FULL 房間已滿；BYE 主動離開
    round 用來丟棄上一局遲到的封包。                                      */
@@ -999,7 +1003,7 @@ function attach(c) {
   c.on('data', m => { if (net.conn === c) receive(m); });
   c.on('close', () => { if (net.conn === c) dropped(); });
   c.on('error', e => { console.warn('[net]', e); if (net.conn === c) dropped(); });
-  game.connected = true; netLog('已連線'); send({ type: 'PING', at: now() });
+  game.connected = true; netLog('已連線'); sendRules(); send({ type: 'PING', at: now() });
   settings.vr = true; save(); syncUI();        // 連線成功：隱藏大廳，進入雙眼畫面
   showGame(); sound('join');
 }
@@ -1008,6 +1012,7 @@ function dropped() {
   if (!game.connected) return;
   game.connected = false; setPhase('offline');
 }
+const sendRules = () => { if (game.mode === 'host') send({ type: 'RULES', purple: settings.purple }); };
 const send = m => { if (net.conn?.open) net.conn.send(m); };
 function netTick() {
   if (!game.connected) return;
@@ -1035,6 +1040,12 @@ function receive(m) {
       else endRound('win');
       break;
     case 'REMATCH': if (!(m.round <= game.round)) startRound(m.round ?? game.round + 1); break;
+    case 'RULES': {
+      if (game.mode !== 'guest') break;
+      const on = m.purple === true, msg = `房主已${on ? '開啟' : '關閉'}虛式・茈`;
+      if (on !== game.hostPurple) { game.hostPurple = on; game.notice = msg; setTimeout(() => { if (game.notice === msg) game.notice = ''; }, 3500); }
+      syncUI(); break;
+    }
     case 'READY': game.foeReady = true; maybeStart(); break;
     case 'PING': send({ type: 'PONG', at: m.at }); break;
     case 'PONG': net.rtt = Math.round(now() - m.at); break;
@@ -1430,7 +1441,7 @@ function hud(cx, cy, u, t, w, h, side) {
   if (['PURPLE_CHARGED', 'COILED'].includes(skill.state)) text(skill.state === 'COILED' ? '張開手，發射！' : '收指再張開發射', side ? cx - u * 10 : cx, cy + u * 14, u * 4.2, C.purple);
   if (settings.bones) {                          // 除錯：手勢狀態、指尖距離、雙方血量
     const cool = skillCool();
-    text(`State: ${!settings.purple ? 'OFF' : cool ? 'COOLDOWN ' + (cool / 1000).toFixed(1) + 's' : skill.state}`, R, B - u * 25, u * 2.8, C.purple, 'right');
+    text(`State: ${!purpleOn() ? 'OFF' : cool ? 'COOLDOWN ' + (cool / 1000).toFixed(1) + 's' : skill.state}`, R, B - u * 25, u * 2.8, C.purple, 'right');
     text(`dist: ${vision.own ? skill.gap.toFixed(3) : '--'}`, R, B - u * 21.4, u * 2.8, C.purple, 'right');
     text(`HP 我 ${game.me}｜對手 ${game.foe}`, R, B - u * 17.7, u * 2.8, C.ink, 'right');
     const f = vision.own?.f, x = R, a = `${vision.delegate} 人形${vision.ms.pose.toFixed(0)}ms ${settings.aimMode === 'card' ? '圖卡' + vision.ms.card.toFixed(0) : '手' + vision.ms.hand.toFixed(0)}ms`;
@@ -1609,7 +1620,7 @@ async function enter(mode) {
   if (mode === 'guest' && !/^\d{4}$/.test(code)) { $('err').textContent = '請輸入 4 位數房號。'; return; }
   const my = ++session, alive = () => my === session;
   unlockAudio(); askGyro(); goFullscreen();     // 都必須在點擊當下呼叫
-  Object.assign(game, { mode, round: 0, connected: false, notice: '' });
+  Object.assign(game, { mode, round: 0, connected: false, notice: '', hostPurple: false }); syncUI();
   $('err').textContent = ''; net.log = []; netLog('開啟鏡頭，請允許使用相機…');
   document.querySelector('.acts').hidden = true; $('wait').hidden = false; $('codeBox').hidden = true;
   try {
@@ -1630,7 +1641,7 @@ function leave() {
   session++; send({ type: 'BYE' }); clearInterval(net.timer);
   const p = net.peer; net.peer = null; net.conn = null; setTimeout(() => p?.destroy(), 200);
   stopCamera(); wake?.release().catch(() => {}); wake = null;
-  game.connected = false; game.mode = null; vision.foe = vision.own = null; setPhase('lobby'); resetSkill();
+  game.connected = false; game.mode = null; syncUI(); vision.foe = vision.own = null; setPhase('lobby'); resetSkill();
   $('lobby').hidden = false; $('err').textContent = ''; document.querySelector('.acts').hidden = false;
   for (const i of ['bar', 'wait', 'settings', 'rotate']) $(i).hidden = true;
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -1641,8 +1652,8 @@ function syncUI() {
   $('bVR').textContent = settings.vr ? '單眼畫面' : 'VR 雙眼';
   $('sZoom').value = settings.zoom; $('sIpd').value = settings.ipd; $('sSens').value = settings.sens; $('sAim').value = settings.aim; $('sStab').value = settings.stab; $('sFocal').value = settings.focal; $('sMode').value = settings.aimMode; $('cardTools').hidden = settings.aimMode !== 'card';
   $('sOpen').value = $('oOpen').value = settings.gapOpen; $('sClose').value = $('oClose').value = settings.gapClose;
-  $('sBones').checked = settings.bones; $('sHoles').checked = settings.holes; $('sPurple').checked = settings.purple; $('purpleTools').hidden = !settings.purple;
-  $('purpleRule').textContent = settings.purple ? '比 YA → 併攏 → 收指 → 張開，傷害 60' : '進遊戲後到「設定」開啟'; $('sSound').checked = settings.sound;
+  $('sBones').checked = settings.bones; $('sHoles').checked = settings.holes; $('sPurple').checked = purpleOn(); $('sPurple').disabled = game.mode === 'guest'; $('purpleLabel').textContent = game.mode === 'guest' ? '啟用虛式・茈（由開房間的人決定）' : '啟用虛式・茈（比 YA 集氣，兩人一起生效）'; $('purpleTools').hidden = !purpleOn();
+  $('purpleRule').textContent = purpleOn() ? '比 YA → 併攏 → 收指 → 張開，傷害 60' : '由開房間的人到「設定」開啟'; $('sSound').checked = settings.sound;
 }
 $('bHost').onclick = () => enter('host');
 $('bJoin').onclick = () => enter('guest');
@@ -1658,7 +1669,7 @@ $('bShare').onclick = async () => {
   catch (e) { if (e.name !== 'AbortError') netLog(u.href); }
 };
 for (const [id, key] of [['sZoom', 'zoom'], ['sIpd', 'ipd'], ['sSens', 'sens'], ['sAim', 'aim'], ['sStab', 'stab'], ['sFocal', 'focal'], ['sOpen', 'gapOpen'], ['sClose', 'gapClose']]) $(id).oninput = e => { settings[key] = +e.target.value; save(); syncUI(); };
-for (const [id, key] of [['sBones', 'bones'], ['sHoles', 'holes'], ['sPurple', 'purple'], ['sSound', 'sound']]) $(id).onchange = e => { settings[key] = e.target.checked; save(); if (key === 'sound') hum(skill.state); syncUI(); };
+for (const [id, key] of [['sBones', 'bones'], ['sHoles', 'holes'], ['sPurple', 'purple'], ['sSound', 'sound']]) $(id).onchange = e => { settings[key] = e.target.checked; save(); if (key === 'sound') hum(skill.state); if (key === 'purple') sendRules(); syncUI(); };
 let beep = 0;
 $('bBeep').onclick = () => {
   unlockAudio(); if (!settings.sound) { settings.sound = true; save(); syncUI(); }
