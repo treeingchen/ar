@@ -16,6 +16,7 @@
   ├─ 3. Camera    後置鏡頭、鏡頭切換
   ├─ 4. Vision    MediaPipe Pose + Hand，兩個模型輪流推論
   ├─ 5. Gesture   手部 21 點 → 比 1 / 比 5 / 扣扳機 / 手腕上抬 / 手指瞄準點
+  │     └ 5b. Card  ArUco 圖卡瞄準：偵測四角 → 立體姿態 → 槍口方向；拇指蓋住格紋＝扣扳機
   ├─ 6. Combat    開火、命中判定（手指瞄準點對 Pose 頭部圓與軀幹多邊形）
   ├─ 7. Net       PeerJS DataConnection；各自管理自己的血量，被打的人扣血並回報
   ├─ 8. Flow      lobby → ready → countdown → playing → over（斷線時 offline）
@@ -85,6 +86,9 @@
   #settings input[type=range]{width:100%;accent-color:var(--hot);height:28px}
   #settings input[type=checkbox]{width:22px;height:22px;accent-color:var(--hot)}
   #settings select{background:#22262a;border:0;border-radius:0;padding:9px;width:100%}
+  #cardTools{display:grid;gap:8px}
+  a{color:var(--hot);font-weight:700}
+  .menu .tip{font-size:14px;color:var(--dim)}
   #rotate{left:50%;top:50%;transform:translate(-50%,-50%);text-align:center;pointer-events:none;width:max-content;max-width:85%}
 </style>
 </head>
@@ -104,7 +108,8 @@
   <label>畫面縮放（數字小，看到的範圍較大）<input id="sZoom" type="range" min="0.5" max="1.5" step="0.05"></label>
   <label>雙眼間距（影像重疊時調整）<input id="sIpd" type="range" min="-0.15" max="0.15" step="0.01"></label>
   <label>開槍手勢靈敏度<input id="sSens" type="range" min="0.6" max="1.5" step="0.05"></label>
-  <label>瞄準方式<select id="sMode"><option value="finger">手指方向（光束延伸）</option><option value="tip">指尖準星（最穩，指尖對準對手）</option></select></label>
+  <label>瞄準方式<select id="sMode"><option value="finger">手指方向（光束延伸）</option><option value="tip">指尖準星（指尖對準對手）</option><option value="card">ArUco 圖卡（貼在玩具槍上，最準）</option></select></label>
+  <div id="cardTools" hidden><a href="aruco-card.pdf" target="_blank" rel="noopener">下載可列印的圖卡（PDF）</a><button id="bZero">圖卡歸零校正</button><button id="bZeroOff">清除歸零</button></div>
   <label>瞄準穩定度（越大越不抖，但反應較慢）<input id="sStab" type="range" min="0.3" max="3" step="0.1"></label>
   <label>瞄準移動幅度（標記跑太遠就調小）<input id="sAim" type="range" min="0.4" max="1.8" step="0.05"></label>
   <label>鏡頭視角校正（轉頭時彈孔會滑動才調）<input id="sFocal" type="range" min="0.4" max="1.2" step="0.01"></label>
@@ -158,6 +163,7 @@
       <div class="join"><input id="room" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="輸入 4 位數房號" aria-label="房號"><button id="bJoin">加入</button></div>
       <button id="bSolo">單人練習（不需連線）</button>
     </div>
+    <p class="tip">想更準：<a href="aruco-card.pdf" target="_blank" rel="noopener">列印瞄準圖卡</a>，進遊戲後在「設定」選 ArUco 圖卡。</p>
     <div id="wait" hidden>
       <div id="codeBox"><p>把房號告訴對手，或傳連結</p><b id="code"></b><button id="bShare" class="primary">分享連結</button></div>
       <p id="log" role="status"></p>
@@ -186,6 +192,16 @@ const GESTURE = {
   flickDeg: 26, flickWindow: 280,  // 手腕上抬角度 / 時間窗 (ms)
   readyHold: 1500,      // 比 5 維持多久視為「準備 / 再玩一次」
 };
+const ARUCO = ['cv', 'aruco'].map(f => `https://cdn.jsdelivr.net/npm/js-aruco2@2.0.0/src/${f}.js`);   // MIT 授權
+// 圖卡尺寸以「標記邊長一半」為 1；整張等比例縮放列印也不影響瞄準方向
+const CARD = {
+  ids: { 10: 'pistol', 25: 'shotgun' },   // ARUCO_MIP_36h12 字典的編號 → 武器
+  half: .0225,                            // 標記邊長一半（公尺，標記 45 mm）
+  slope: 25,                              // 立架斜面與槍管的夾角（度）
+  strip: { y0: 27.5 / 22.5, y1: 39.5 / 22.5, cols: 8, rows: 2 },     // 扳機格紋（標記正下方）
+  covered: .35, clear: .62,               // 格紋對比低於 covered＝被拇指蓋住；全部高於 clear 才能再開下一槍
+  rewind: 130,                            // 按下時手會晃，採用多久以前的瞄準點 (ms)
+};
 const AIM = {
   distance: 3,          // 看不到對手時假設的目標距離（公尺）；看得到時由肩寬估算
   maxGain: 12,          // 手指幾乎橫擺時，延伸倍率的上限
@@ -201,7 +217,7 @@ const POSE_MEMORY = 450;  // 對手短暫被自己的手擋住時，仍沿用最
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const video = $('cam'), canvas = $('view'), ctx = canvas.getContext('2d', { alpha: false });
-const settings = Object.assign({ vr: false, zoom: 1, ipd: 0, sens: 1, aim: 1, aimMode: 'finger', stab: 1, focal: .77, bones: true, sound: true, cam: '' },
+const settings = Object.assign({ vr: false, zoom: 1, ipd: 0, sens: 1, aim: 1, aimMode: 'finger', cardDir: null, stab: 1, focal: .77, bones: true, sound: true, cam: '' },
   (() => { try { return JSON.parse(localStorage.arDuel || '{}'); } catch { return {}; } })());
 const save = () => { try { localStorage.arDuel = JSON.stringify(settings); } catch {} };
 
@@ -249,7 +265,7 @@ function stopCamera() { stream?.getTracks().forEach(t => t.stop()); stream = nul
 
 /* ───────────────────────── 4. Vision ───────────────────────── */
 const vision = { status: 'idle', delegate: params.has('cpu') ? 'CPU' : 'GPU', pose: null, hand: null,
-  turn: 0, nextAt: 0, lastTime: -1, fails: 0, ms: { pose: 0, hand: 0 }, foe: null, own: null };
+  turn: 0, nextAt: 0, lastTime: -1, fails: 0, ms: { pose: 0, hand: 0, card: 0 }, foe: null, own: null };
 let mp = null, fileset = null;
 
 async function loadVision() {
@@ -277,15 +293,18 @@ async function createModels() {
 }
 // 每次只跑一個模型，每 2 次 Hand 跑 1 次 Pose（瞄準要跟手），避免單一畫面更新卡太久
 function stepVision(t) {
-  if (vision.status !== 'ok' || t < vision.nextAt || video.readyState < 2 || video.currentTime === vision.lastTime) return;
+  const useCard = settings.aimMode === 'card' && card.detector;
+  if ((vision.status !== 'ok' && !useCard) || t < vision.nextAt || video.readyState < 2 || video.currentTime === vision.lastTime) return;
   vision.lastTime = video.currentTime;
-  const kind = vision.turn++ % 3 === 2 ? 'pose' : 'hand', t0 = now();
+  const kind = vision.status === 'ok' && vision.turn++ % 3 === 2 ? 'pose' : settings.aimMode === 'card' ? 'card' : 'hand', t0 = now();
   try {
     if (kind === 'pose') readFoe(vision.pose.detectForVideo(video, t0), t0);
+    else if (kind === 'card') { if (useCard) readCard(t0); }
     else readHand(vision.hand.detectForVideo(video, t0), t0);
     vision.fails = 0;
   } catch (e) {
     console.warn(kind, e);
+    if (kind === 'card') return;
     if (++vision.fails >= 5) {
       if (vision.delegate === 'CPU') { vision.status = 'error'; return; }
       vision.delegate = 'CPU'; vision.status = 'loading'; vision.fails = 0;
@@ -461,8 +480,194 @@ function trackHold(t) {
 }
 const holdProgress = () => g.openFrom ? clamp((now() - g.openFrom) / GESTURE.readyHold, 0, 1) : 0;
 
+/* ───────────────────────── 5b. Card（ArUco 圖卡） ─────────────────────────
+   座標：圖卡 x 向右、y 向下、z 穿入紙面；鏡頭 x 向右、y 向下、z 向前。
+   圖卡刻意斜放：正對鏡頭的平面，角度變化幾乎不影響外形，誤差會很大；斜著看就敏感得多。 */
+const card = { detector: null, loading: null, canvas: document.createElement('canvas'), roi: null, seen: 0, pose: null, corners: null, armed: false, strip: [], zero: null };
+function loadCardLib() {
+  const add = src => new Promise((ok, no) => { const el = document.createElement('script'); el.src = src; el.onload = ok; el.onerror = no; document.head.append(el); });
+  return card.loading ??= add(ARUCO[0]).then(() => add(ARUCO[1])).then(() => {
+    card.detector = new window.AR.Detector({ dictionaryName: 'ARUCO_MIP_36h12', maxHammingDistance: 3 });
+  }).catch(() => { card.loading = null; game.notice = '圖卡辨識元件載入失敗，請檢查網路後重選瞄準方式'; });
+}
+// 取影像的一塊；長邊超過 limit 就縮小
+function grab(x, y, w, h, limit) {
+  const k = Math.min(1, limit / Math.max(w, h)), c = card.canvas, cw = Math.round(w * k), ch = Math.round(h * k);
+  if (c.width !== cw || c.height !== ch) { c.width = cw; c.height = ch; }
+  const g2 = card.ctx ??= c.getContext('2d', { willReadFrequently: true });
+  g2.drawImage(video, x, y, w, h, 0, 0, cw, ch);
+  return { x, y, k: cw / w, img: g2.getImageData(0, 0, cw, ch) };
+}
+function boxAround(cs, pad) {
+  const W = video.videoWidth, H = video.videoHeight, xs = cs.map(c => c.x), ys = cs.map(c => c.y);
+  const size = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) * pad;
+  const x = Math.floor(Math.max(0, Math.min(...xs) - size)), y = Math.floor(Math.max(0, Math.min(...ys) - size));
+  return [x, y, Math.ceil(Math.min(W, Math.max(...xs) + size)) - x, Math.ceil(Math.min(H, Math.max(...ys) + size)) - y];
+}
+function findCard(area) {
+  let best = null, size = 0;
+  for (const m of card.detector.detect(area.img)) {
+    if (!CARD.ids[m.id]) continue;
+    const cs = m.corners.map(c => ({ x: c.x / area.k + area.x, y: c.y / area.k + area.y })), d = dist(cs[0], cs[2]);
+    if (d > size) { size = d; best = { id: m.id, corners: cs }; }       // 兩張都看到時取較近的
+  }
+  return best;
+}
+function readCard(t) {
+  const W = video.videoWidth, H = video.videoHeight;
+  let found = card.roi && findCard(grab(...card.roi, 640));             // 先找上次附近，快很多
+  found ??= findCard(grab(0, 0, W, H, 960));
+  if (!found) { card.roi = null; if (t - card.seen > AIM.memory) { card.pose = null; card.armed = false; } return; }
+  const area = grab(...boxAround(found.corners, .55), 1e4), gray = sampler(area);
+  const corners = refine(found.corners, gray) || found.corners, pose = solvePose(corners);
+  card.roi = boxAround(corners, 1.1);
+  if (!pose) return;
+  const fresh = t - card.seen > AIM.memory;
+  if (fresh) card.armed = false;
+  Object.assign(card, { seen: t, pose, corners });
+  const kind = CARD.ids[found.id];
+  if (kind !== game.weapon) { game.weapon = kind; card.armed = false; sound('switch'); }
+  updateAim(cardAim(pose), t);
+  readTrigger(pose, gray, t);
+  if (card.zero) sampleZero(pose, t);
+}
+function sampler({ img, x: ox, y: oy, k }) {
+  const { width: w, height: h, data } = img, at = (x, y) => { const i = (y * w + x) * 4; return data[i] * .299 + data[i + 1] * .587 + data[i + 2] * .114; };
+  return (px, py) => {
+    const x = clamp((px - ox) * k - .5, 0, w - 1.001), y = clamp((py - oy) * k - .5, 0, h - 1.001), i = x | 0, j = y | 0, a = x - i, b = y - j;
+    return (at(i, j) * (1 - a) + at(i + 1, j) * a) * (1 - b) + (at(i, j + 1) * (1 - a) + at(i + 1, j + 1) * a) * b;
+  };
+}
+// 次像素角點：沿四條邊找黑白交界、各擬合一條直線，再求交點。防抖的關鍵在這裡
+function refine(cs, gray) {
+  const lines = [];
+  for (let e = 0; e < 4; e++) {
+    const a = cs[e], b = cs[(e + 1) % 4], len = dist(a, b), nx = (b.y - a.y) / len, ny = -(b.x - a.x) / len;     // 指向外側
+    const R = clamp(len * .07, 2, 7), pts = [];
+    for (let i = 0; i < 24; i++) {
+      const u = .1 + .8 * i / 23, x = a.x + (b.x - a.x) * u, y = a.y + (b.y - a.y) * u, st = .5, g1 = [];
+      for (let d = -R; d <= R; d += st) g1.push(gray(x + nx * (d + 1), y + ny * (d + 1)) - gray(x + nx * (d - 1), y + ny * (d - 1)));
+      const m = g1.reduce((q, v, j) => v > g1[q] ? j : q, 0);
+      if (g1[m] < 18) continue;
+      let sw = 0, sd = 0;                                               // 以梯度加權重心取得小數位置
+      for (let j = Math.max(0, m - 4); j <= Math.min(g1.length - 1, m + 4); j++) { const v = Math.max(0, g1[j] - g1[m] * .2); sw += v; sd += v * (j * st - R); }
+      pts.push({ x: x + nx * sd / sw, y: y + ny * sd / sw });
+    }
+    let use = pts, line = null;
+    for (let pass = 0; pass < 3; pass++) {
+      if (use.length < 8) return null;
+      const n = use.length, mx = use.reduce((q, p) => q + p.x, 0) / n, my = use.reduce((q, p) => q + p.y, 0) / n;
+      let xx = 0, xy = 0, yy = 0; for (const p of use) { xx += (p.x - mx) ** 2; xy += (p.x - mx) * (p.y - my); yy += (p.y - my) ** 2; }
+      const th = .5 * Math.atan2(2 * xy, xx - yy); line = { mx, my, c: Math.cos(th), s: Math.sin(th) };
+      const err = p => Math.abs(-(p.x - line.mx) * line.s + (p.y - line.my) * line.c), sg = Math.sqrt(use.reduce((q, p) => q + err(p) ** 2, 0) / n);
+      use = pts.filter(p => err(p) <= Math.max(.25, sg * 1.8));
+    }
+    lines.push(line);
+  }
+  const out = lines.map((l, i) => {                                     // 角 i 是邊 i-1 與邊 i 的交點
+    const m = lines[(i + 3) % 4], det = l.s * m.c - l.c * m.s; if (Math.abs(det) < 1e-3) return null;
+    const u = ((m.mx - l.mx) * -m.s + (m.my - l.my) * m.c) / det;
+    return { x: l.mx + l.c * u, y: l.my + l.s * u };
+  });
+  return out.every((c, i) => c && dist(c, cs[i]) < 9) ? out : null;
+}
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2], unit = a => { const n = Math.hypot(...a); return a.map(v => v / n); };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const turn3 = (R, v) => R.map(row => dot3(row, v)), unturn3 = (R, v) => [0, 1, 2].map(i => R[0][i] * v[0] + R[1][i] * v[1] + R[2][i] * v[2]);
+const mul3 = (A, B) => A.map(row => [0, 1, 2].map(j => row[0] * B[0][j] + row[1] * B[1][j] + row[2] * B[2][j]));
+function rodrigues(w) {
+  const a = Math.hypot(...w); if (a < 1e-12) return [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  const [x, y, z] = w.map(v => v / a), c = Math.cos(a), s2 = Math.sin(a), C1 = 1 - c;
+  return [[c + x * x * C1, x * y * C1 - z * s2, x * z * C1 + y * s2], [y * x * C1 + z * s2, c + y * y * C1, y * z * C1 - x * s2], [z * x * C1 - y * s2, z * y * C1 + x * s2, c + z * z * C1]];
+}
+function solve(A, b) {                                                 // 高斯消去
+  const n = b.length, M = A.map((row, i) => [...row, b[i]]);
+  for (let i = 0; i < n; i++) {
+    let p = i; for (let j = i + 1; j < n; j++) if (Math.abs(M[j][i]) > Math.abs(M[p][i])) p = j;
+    if (Math.abs(M[p][i]) < 1e-14) return null; [M[i], M[p]] = [M[p], M[i]];
+    for (let j = 0; j < n; j++) if (j !== i) { const f = M[j][i] / M[i][i]; for (let k = i; k <= n; k++) M[j][k] -= f * M[i][k]; }
+  }
+  return M.map((row, i) => row[n] / row[i]);
+}
+const SQUARE = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, y]) => [x * CARD.half, y * CARD.half, 0]);
+const barrel = () => settings.cardDir || [0, -Math.cos(CARD.slope * Math.PI / 180), Math.sin(CARD.slope * Math.PI / 180)];
+// 四個角 → 圖卡的旋轉 R 與位置 T。平面標記有兩個相近解，各自最佳化後選「槍口朝前」的那個
+function solvePose(cs) {
+  const f = focalPx(), q = cs.map(c => [(c.x - video.videoWidth / 2) / f, (c.y - video.videoHeight / 2) / f]), A = [], b = [];
+  SQUARE.forEach(([X, Y], i) => { const [u, v] = q[i]; A.push([X, Y, 1, 0, 0, 0, -u * X, -u * Y], [0, 0, 0, X, Y, 1, -v * X, -v * Y]); b.push(u, v); });
+  const h = solve(A, b); if (!h) return null;
+  const c1 = [h[0], h[3], h[6]], c2 = [h[1], h[4], h[7]], k = 2 / (Math.hypot(...c1) + Math.hypot(...c2)), T0 = [h[2] * k, h[5] * k, k];
+  const r1 = unit(c1), r3 = unit(cross(r1, c2)), r2 = cross(r3, r1), R0 = [0, 1, 2].map(i => [r1[i], r2[i], r3[i]]);
+  const residual = (R, T) => { const e = []; SQUARE.forEach((P, i) => { const v = turn3(R, P), z = v[2] + T[2]; e.push((v[0] + T[0]) / z - q[i][0], (v[1] + T[1]) / z - q[i][1]); }); return e; };
+  const cost = e => e.reduce((a, v) => a + v * v, 0);
+  const polish = (R, T) => {
+    let e = residual(R, T), lam = 1e-3;
+    for (let it = 0; it < 12; it++) {
+      const J = []; for (let j = 0; j < 6; j++) { const d = [0, 0, 0, 0, 0, 0]; d[j] = 1e-6; const e2 = residual(mul3(rodrigues(d.slice(0, 3)), R), T.map((v, i) => v + d[3 + i])); J.push(e2.map((v, i) => (v - e[i]) / 1e-6)); }
+      const N = J.map((a, i) => J.map((c, j) => a.reduce((m, v, n) => m + v * c[n], 0) * (i === j ? 1 + lam : 1))), g1 = J.map(a => -a.reduce((m, v, n) => m + v * e[n], 0)), d = solve(N, g1);
+      if (!d) break;
+      const R2 = mul3(rodrigues(d.slice(0, 3)), R), T2 = T.map((v, i) => v + d[3 + i]), e2 = residual(R2, T2), gain = cost(e) - cost(e2);
+      if (gain > 0) { R = R2; T = T2; e = e2; lam *= .2; if (gain < 1e-14) break; } else { lam *= 8; if (lam > 1e6) break; }
+    }
+    return { R, T, dir: turn3(R, barrel()), err: Math.sqrt(cost(e) / 4) * f };
+  };
+  const v = unit(T0), flip = [0, 1, 2].map(i => [0, 1, 2].map(j => 2 * v[i] * v[j] - (i === j ? 1 : 0)));
+  const all = [polish(R0, T0), polish(mul3(flip, R0).map(row => [-row[0], -row[1], row[2]]), T0)].filter(p => p.T[2] > 0 && p.err < 4);
+  const front = all.filter(p => p.dir[2] > .35).sort((a, c) => a.err - c.err);
+  return front[0] || null;
+}
+function targetDistance() { const foe = foeNow(); return foe ? clamp(focalPx() * .42 / foe.size, 1.2, 8) : AIM.distance; }
+function cardAim({ T, dir }) {
+  const k = (targetDistance() - T[2]) / dir[2], f = focalPx(), D = T[2] + dir[2] * k;
+  return { x: video.videoWidth / 2 + (T[0] + dir[0] * k) / D * f, y: video.videoHeight / 2 + (T[1] + dir[1] * k) / D * f };
+}
+function onCard({ R, T }, x, y) {       // 圖卡上的點（以標記半邊長為 1）→ 影像像素
+  const v = turn3(R, [x * CARD.half, y * CARD.half, 0]), f = focalPx(), z = v[2] + T[2];
+  return { x: video.videoWidth / 2 + (v[0] + T[0]) / z * f, y: video.videoHeight / 2 + (v[1] + T[1]) / z * f };
+}
+// 扳機：量格紋的黑白對比（用標記本身的黑白當基準，所以不受明暗影響），任一段消失就是被拇指蓋住
+function readTrigger(pose, gray, t) {
+  const at = (x, y) => { const p = onCard(pose, x, y); return gray(p.x, p.y); }, avg = a => a.reduce((m, v) => m + v, 0) / a.length;
+  const black = avg([-.8, -.4, 0, .4, .8].map(x => at(x, -.875))), white = avg([-.8, -.4, 0, .4, .8].map(x => at(x, -1.12))), S1 = CARD.strip, cw = 2 / S1.cols, ch = (S1.y1 - S1.y0) / S1.rows;
+  if (white - black < 25) return;
+  const inside = [[-1, S1.y1], [1, S1.y1], [-1, S1.y0], [1, S1.y0]].map(([x, y]) => onCard(pose, x, y)).every(p => p.x > 2 && p.y > 2 && p.x < video.videoWidth - 2 && p.y < video.videoHeight - 2);
+  if (!inside) { card.armed = false; card.strip = []; return; }      // 格紋被切到畫面外，不能當成被拇指蓋住
+  card.strip = [0, 1, 2, 3].map(seg => {
+    let sum = 0, n = 0;
+    for (let c = seg * 2; c < seg * 2 + 2; c++) for (let row = 0; row < S1.rows; row++) for (const ox of [.35, .65]) for (const oy of [.35, .65]) {
+      sum += at(-1 + (c + ox) * cw, S1.y0 + (row + oy) * ch) * ((c + row) % 2 ? 1 : -1); n++;
+    }
+    return sum / n * 2 / (white - black);
+  });
+  const low = Math.min(...card.strip);
+  if (low > CARD.clear) card.armed = true;
+  else if (card.armed && low < CARD.covered) { card.armed = false; trigger('card', aimAt(t - CARD.rewind)); }
+}
+// 歸零：4 秒內把槍對準畫面中央的十字，記下此時圖卡與瞄準方向的關係，抵消貼歪的誤差
+function startZero() { card.zero = { until: now() + 4000, sum: [0, 0, 0], n: 0 }; $('settings').hidden = true; }
+function sampleZero(pose, t) {
+  if (card.zero.until - t > 900) return;
+  const d = unturn3(pose.R, unit([-pose.T[0], -pose.T[1], targetDistance() - pose.T[2]]));
+  card.zero.sum = card.zero.sum.map((v, i) => v + d[i]); card.zero.n++;
+}
+function endZero() {
+  const z = card.zero; card.zero = null;
+  const d = z.n >= 3 && unit(z.sum), base = [0, -Math.cos(CARD.slope * Math.PI / 180), Math.sin(CARD.slope * Math.PI / 180)];
+  const good = d && dot3(d, base) > Math.cos(35 * Math.PI / 180);
+  if (good) { settings.cardDir = d; save(); aimState.t = 0; }
+  const msg = game.notice = good ? '歸零完成' : d ? '歸零失敗：圖卡方向差太多，請檢查箭頭是否朝槍口' : '歸零失敗：沒有看到圖卡';
+  setTimeout(() => { if (game.notice === msg) game.notice = ''; }, 3500);
+}
+
 /* ───────────────────────── 6. Combat ───────────────────────── */
 // at：瞄準點（影像像素）。沒有手也沒有點擊位置時，退回畫面中央
+// 圖卡模式：準備、結算、斷線畫面上「瞄準按鈕開槍」等同按下它
+function trigger(source, at = aimNow()) {
+  const m = vision.view?.map, p = at && m && { x: m.ox + at.x * m.s, y: m.oy + at.y * m.s };
+  if (settings.aimMode === 'card' && p && canPress() && btnRects.some(([a, b, w, h]) => p.x >= a && p.x <= a + w && p.y >= b && p.y <= b + h)) {
+    if (game.phase === 'ready' || now() - game.phaseAt > 1500) { sound('pistol'); press(); }
+  } else fire(source, at);
+}
 function fire(source, at = aimNow()) {
   if (game.phase !== 'playing' && game.phase !== 'ready') return;   // ready 階段可試射，不扣血
   const w = WEAPONS[game.weapon], t = now();
@@ -480,7 +685,7 @@ function fire(source, at = aimNow()) {
   const foe = foeNow();
   let part = null;
   for (const s of shots) { s.hit = hitTest(foe, s, w.tolerance * H); part = s.hit === 'head' ? 'head' : part || s.hit; }
-  const own = vision.own && t - vision.own.t < 400 ? vision.own.p[game.weapon === 'pistol' ? 8 : 12] : { x: W / 2, y: H * .95 };
+  const own = muzzle() || { x: W / 2, y: H * .95 };
   fx.shot = { t, shots, from: { ...own }, weapon: game.weapon, source };
   sound(game.weapon);
   const missed = shots.filter(q => !q.hit);
@@ -490,6 +695,10 @@ function fire(source, at = aimNow()) {
   fx.hitText = (part === 'head' ? '爆頭' : '命中') + (game.phase === 'playing' ? ' −' + w.dmg : '');
   sound('hit');
   if (game.phase === 'playing') dealDamage(game.weapon, part);
+}
+function muzzle() {           // 光束與彈道的起點：圖卡上緣，或指尖
+  if (settings.aimMode === 'card') return card.pose && now() - card.seen < AIM.memory ? onCard(card.pose, 0, -1.25) : null;
+  return vision.own && now() - vision.own.t < AIM.memory ? vision.own.p[game.weapon === 'pistol' ? 8 : 12] : null;
 }
 function hitTest(foe, s, tol) {
   if (!foe) return null;
@@ -740,8 +949,15 @@ function drawEye(x, y, w, h, side, t) {
   }
   if (foe && !['over', 'offline'].includes(game.phase)) hpBar3D(map(foe.top), clamp(foe.size * s * 1.3, u * 22, u * 46), game.foe, u, side);
   drawShot(map, s, u, side, t);
-  if (!['over', 'offline'].includes(game.phase)) { aimMarker(map, u, t, foe, VH, side); hud(cx, cy, u, t, w, h, side); }
+  const late = settings.aimMode === 'card' && canPress();      // 要瞄準按鈕，標記得畫在按鈕上面
+  if (!['over', 'offline'].includes(game.phase)) { if (!late) aimMarker(map, u, t, foe, VH, side); hud(cx, cy, u, t, w, h, side); }
   overlay(cx, cy, u, w, h, x, y, t);
+  if (late) aimMarker(map, u, t, foe, VH, side);
+  if (settings.bones && settings.aimMode === 'card' && card.pose && t - card.seen < AIM.memory) cardOutline(map, u);
+  if (card.zero) {
+    ctx.strokeStyle = C.hot; ctx.lineWidth = u * .6; ctx.beginPath(); ctx.moveTo(cx - u * 9, cy); ctx.lineTo(cx + u * 9, cy); ctx.moveTo(cx, cy - u * 9); ctx.lineTo(cx, cy + u * 9); ctx.stroke();
+    text(`把槍對準十字，保持不動 ${Math.max(1, Math.ceil((card.zero.until - t) / 1000))}`, cx, cy - u * 15, u * 5, C.hot);
+  }
   // 受擊紅光
   const hurt = 1 - (t - fx.hurt) / 650;
   if (hurt > 0) {
@@ -819,6 +1035,14 @@ function drawHoles(map, s, t, foe, own) {
     ctx.restore();
   }
 }
+function cardOutline(map, u) {
+  ctx.strokeStyle = '#5fd3ff'; ctx.lineWidth = u * .6; ctx.beginPath();
+  for (const [x, y] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { const p = map(onCard(card.pose, x, y)); ctx.lineTo(p.x, p.y); } ctx.closePath(); ctx.stroke();
+  card.strip.forEach((v, i) => {              // 扳機格紋：綠＝看得到，紅＝被蓋住
+    const a = map(onCard(card.pose, -1 + i * .5, CARD.strip.y0)), b = map(onCard(card.pose, -.5 + i * .5, CARD.strip.y0));
+    ctx.strokeStyle = v < CARD.covered ? C.foe : v > CARD.clear ? '#5fe08a' : C.hot; ctx.lineWidth = u; ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  });
+}
 // 光束＋小型瞄準標記：畫在手指指到的位置；手不在畫面中就不顯示
 function beam(a, b, u, side, on, cone) {
   a.x -= side * u; const d = dist(a, b); if (d < u * 2) return;
@@ -834,7 +1058,8 @@ function aimMarker(map, u, t, foe, VH, side) {
   const w = WEAPONS[game.weapon], aim = aimNow();
   if (aim) {
     const p = map(aim), on = hitTest(foe, aim, w.tolerance * VH), r = u * (w.spread ? 2.6 : 1.8), cd = (t - game.lastShot) / w.cooldown;
-    if (vision.own) beam(map(vision.own.p[game.weapon === 'pistol' ? 8 : 12]), p, u, side, on, w.spread * VH * map.s);
+    const from = muzzle();
+    if (from) beam(map(from), p, u, side, on, w.spread * VH * map.s);
     for (const [width, color] of [[u * 1.1, 'rgba(0,0,0,.8)'], [u * .5, on ? C.foe : C.ink]]) { ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 7); ctx.stroke(); }
     ctx.fillStyle = on ? C.foe : C.ink; ctx.beginPath(); ctx.arc(p.x, p.y, u * .55, 0, 7); ctx.fill();
     if (cd < 1) { ctx.strokeStyle = C.hot; ctx.lineWidth = u * .6; ctx.beginPath(); ctx.arc(p.x, p.y, r + u * 1.3, -Math.PI / 2, -Math.PI / 2 + cd * Math.PI * 2); ctx.stroke(); }   // 冷卻
@@ -877,13 +1102,13 @@ function hud(cx, cy, u, t, w, h, side) {
   if (game.phase !== 'ready') side ? radar(L, B - u * 19, u * 23, u * 14, u, t, wp, cd) : radar(L, B - u * 27, u * 34, u * 21, u, t, wp, cd);
   // 左上：提示框
   const msg = { idle: '', loading: 'AI 模型載入中（約 20 MB）…', error: 'AI 模型載入失敗，請檢查網路後重新整理' }[vision.status]
-    ?? (game.notice || (game.phase === 'playing' && !foeNow() ? '畫面中找不到對手' : game.phase === 'playing' && !aimNow() ? '把手伸到鏡頭前，用手指瞄準' : ''));
+    ?? (game.notice || (game.phase === 'playing' && !foeNow() ? '畫面中找不到對手' : game.phase === 'playing' && !aimNow() ? (settings.aimMode === 'card' ? (card.detector ? '讓槍上的圖卡進入畫面' : '圖卡辨識元件載入中…') : '把手伸到鏡頭前，用手指瞄準') : ''));
   if (msg) helpBox(msg, L, T, u, X - u * 2);
   // 下方：任務字幕
   if (game.phase === 'playing' && t - game.phaseAt > 700 && t - game.phaseAt < 5000) segments([['解決 ', C.ink], ['對手', '#ff6058'], ['。', C.ink]], side ? cx + u * 8 : cx, B - u * 3, u * 5);
   if (game.connected) text(`● 已連線 房號${net.code} ${net.rtt}ms`, R, B - u * 5.5, u * 2.8, C.cash, 'right');
   if (settings.bones) {
-    const f = vision.own?.f, x = R, a = `${vision.delegate} 人形${vision.ms.pose.toFixed(0)}ms 手${vision.ms.hand.toFixed(0)}ms`;
+    const f = vision.own?.f, x = R, a = `${vision.delegate} 人形${vision.ms.pose.toFixed(0)}ms ${settings.aimMode === 'card' ? '圖卡' + vision.ms.card.toFixed(0) : '手' + vision.ms.hand.toFixed(0)}ms`;
     text(a, x, B - u * 14, u * 2.8, C.ink, 'right');
     if (f) text(`${f.one ? '比1' : f.four ? (g.five ? '比5' : '比4') : '其他'} 拇指${f.thumb.toFixed(2)} 仰角${f.pitch.toFixed(0)}°`, x, B - u * 10, u * 2.8, C.armor, 'right');
   }
@@ -970,7 +1195,7 @@ function overlay(cx, cy, u, w, h, x, y, t) {
   const by = cy + u * (p === 'ready' ? 24 : 11);
   if (p === 'ready' && game.ready) return text('等待對手準備…', cx, by, u * 5);
   button({ ready: '準備開始', over: '再玩一次', offline: '返回大廳' }[p], cx, by, u, holdProgress());
-  text('按按鈕，或比 5 維持 1.5 秒', cx, by + u * 10, u * 3.8);
+  text(settings.aimMode === 'card' ? '瞄準按鈕開槍，或點一下螢幕' : '按按鈕，或比 5 維持 1.5 秒', cx, by + u * 10, u * 3.8);
   if (p === 'ready' && game.foeReady && game.mode !== 'solo') text('對手已準備好', cx, by - u * 9, u * 4, C.hot);
 }
 // canvas 不會自動觸發網路字型下載，先把畫面用到的字載好
@@ -1054,7 +1279,7 @@ let quiet = 0;
 function wakeBar() { $('bar').classList.remove('quiet'); clearTimeout(quiet); quiet = setTimeout(() => $('bar').classList.add('quiet'), 4000); }
 function syncUI() {
   $('bVR').textContent = settings.vr ? '單眼畫面' : 'VR 雙眼';
-  $('sZoom').value = settings.zoom; $('sIpd').value = settings.ipd; $('sSens').value = settings.sens; $('sAim').value = settings.aim; $('sStab').value = settings.stab; $('sFocal').value = settings.focal; $('sMode').value = settings.aimMode;
+  $('sZoom').value = settings.zoom; $('sIpd').value = settings.ipd; $('sSens').value = settings.sens; $('sAim').value = settings.aim; $('sStab').value = settings.stab; $('sFocal').value = settings.focal; $('sMode').value = settings.aimMode; $('cardTools').hidden = settings.aimMode !== 'card';
   $('sBones').checked = settings.bones; $('sSound').checked = settings.sound;
 }
 $('bHost').onclick = () => enter('host');
@@ -1072,7 +1297,10 @@ $('bShare').onclick = async () => {
 };
 for (const [id, key] of [['sZoom', 'zoom'], ['sIpd', 'ipd'], ['sSens', 'sens'], ['sAim', 'aim'], ['sStab', 'stab'], ['sFocal', 'focal']]) $(id).oninput = e => { settings[key] = +e.target.value; save(); };
 for (const [id, key] of [['sBones', 'bones'], ['sSound', 'sound']]) $(id).onchange = e => { settings[key] = e.target.checked; save(); };
-$('sMode').onchange = e => { settings.aimMode = e.target.value; aimState.t = ray.t = 0; save(); };
+function setMode() { aimState.t = ray.t = 0; vision.own = null; card.zero = null; if (settings.aimMode === 'card') loadCardLib(); syncUI(); }
+$('sMode').onchange = e => { settings.aimMode = e.target.value; save(); setMode(); };
+$('bZero').onclick = startZero;
+$('bZeroOff').onclick = () => { settings.cardDir = null; save(); $('bZeroOff').textContent = '已清除'; setTimeout(() => $('bZeroOff').textContent = '清除歸零', 1500); };
 $('sCam').onchange = async e => { settings.cam = e.target.value; save(); try { await startCamera(); vision.lastTime = -1; } catch (x) { game.notice = x.message; } };
 $('bHurt').onclick = () => { takeHit(game.phase === 'playing' ? 15 : 0); };
 
@@ -1088,22 +1316,27 @@ canvas.addEventListener('pointerdown', e => {
 });
 addEventListener('keydown', e => {      // 電腦測試：空白鍵開槍、1 / 5 換槍、Enter 準備、V 切換 VR
   if (game.phase === 'lobby' || e.repeat || /INPUT|SELECT|BUTTON/.test(e.target.tagName)) return;
-  if (e.key === ' ') fire('key'); if (e.key === '1') game.weapon = 'pistol'; if (e.key === '5') game.weapon = 'shotgun';
-  if (e.key === 'Enter') press(); if (e.key === 'v') $('bVR').click();
+  if ([' ', 'PageDown', 'PageUp', 'AudioVolumeUp'].includes(e.key)) trigger('key');     // 後三個給藍牙簡報筆／自拍鈕
+  if (e.key === '1') game.weapon = 'pistol'; if (e.key === '5') game.weapon = 'shotgun';
+  if (e.key === 'Enter') canPress() ? press() : trigger('key'); if (e.key === 'v') $('bVR').click();
 });
 addEventListener('pagehide', () => send({ type: 'BYE' }));
 
+let padDown = false;
 function loop() {
   requestAnimationFrame(loop);
   if (game.phase === 'lobby') return;
   const t = now();
   if (game.phase === 'countdown' && t - game.phaseAt > 3000) setPhase('playing');
+  if (card.zero && t > card.zero.until) endZero();
+  const pressed = [...navigator.getGamepads?.() ?? []].some(p => p?.buttons.some(b => b.pressed));      // 藍牙手把任一鍵
+  if (pressed && !padDown) trigger('pad'); padDown = pressed;
   try { stepVision(t); glideAim(now()); render(now()); } catch (e) { console.error(e); }
   $('rotate').hidden = !(settings.vr && innerHeight > innerWidth);
 }
 if (/^\d{4}$/.test(params.get('room') || '')) $('room').value = params.get('room');
-syncUI(); loop();
-window.__duel = { game, vision, net, g, settings, fx, handFeatures, gestureStep, fire, aimPoint, updateAim, glideAim, aimState, ray, holes, holeAt, gyroNow };   // 主控台除錯用
+setMode(); loop();
+window.__duel = { card, readCard, solvePose, cardAim, startZero, game, vision, net, g, settings, fx, handFeatures, gestureStep, fire, aimPoint, updateAim, glideAim, aimState, ray, holes, holeAt, gyroNow };   // 主控台除錯用
 </script>
 </body>
 </html>
