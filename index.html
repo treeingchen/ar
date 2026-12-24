@@ -1258,7 +1258,7 @@ function drawShot(map, s, u, side, t) {
 /* 虛式・茈的畫面。光暈先畫成貼圖再以加亮方式疊上，手機才跑得動 */
 const GLOW = Object.fromEntries([['blue', '40,110,255'], ['red', '255,40,50'], ['purple', '176,60,255']].map(([k, rgb]) => {
   const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d'), gr = x.createRadialGradient(128, 128, 0, 128, 128, 128);
-  for (const [at, col] of [[0, 'rgba(255,255,255,1)'], [.1, 'rgba(255,255,255,.95)'], [.2, `rgba(${rgb},1)`], [.42, `rgba(${rgb},.5)`], [.7, `rgba(${rgb},.13)`], [1, `rgba(${rgb},0)`]]) gr.addColorStop(at, col);
+  for (const [at, col] of [[0, 'rgba(255,255,255,1)'], [.08, 'rgba(255,255,255,.85)'], [.22, `rgba(${rgb},.8)`], [.4, `rgba(${rgb},.42)`], [.6, `rgba(${rgb},.17)`], [.8, `rgba(${rgb},.045)`], [1, `rgba(${rgb},0)`]]) gr.addColorStop(at, col);
   x.fillStyle = gr; x.fillRect(0, 0, 256, 256); return [k, c];
 }));
 const rnd = n => { const v = Math.sin(n * 127.1) * 43758.5453; return v - Math.floor(v); };      // 固定亂數：左右眼看到同一個圖案
@@ -1268,85 +1268,91 @@ const HALO = Object.fromEntries([['blue', '0,40,190'], ['red', '190,0,20'], ['pu
   gr.addColorStop(0, `rgba(${rgb},.95)`); gr.addColorStop(.45, `rgba(${rgb},.6)`); gr.addColorStop(1, `rgba(${rgb},0)`); x.fillStyle = gr; x.fillRect(0, 0, 128, 128); return [k, c];
 }));
 function halo(kind, x, y, r) { const m = ctx.globalCompositeOperation; ctx.globalCompositeOperation = 'source-over'; ctx.drawImage(HALO[kind], x - r, y - r, r * 2, r * 2); ctx.globalCompositeOperation = m; }
-function bolt(x0, y0, x1, y1, amp, seed, width, color) {      // 閃電：深色邊由光暈代替，外粗內白兩層
-  const n = 9, nx = y0 - y1, ny = x1 - x0, d = Math.hypot(nx, ny) || 1;
-  for (const [w, c] of [[width * 3, color], [width, '#fff']]) {
-    ctx.strokeStyle = c; ctx.lineWidth = w; ctx.beginPath(); ctx.moveTo(x0, y0);
-    for (let i = 1; i < n; i++) { const k = i / n, o = (rnd(seed + i) - .5) * 2 * amp * Math.sin(k * Math.PI); ctx.lineTo(x0 + (x1 - x0) * k + nx / d * o, y0 + (y1 - y0) * k + ny / d * o); }
-    ctx.lineTo(x1, y1); ctx.stroke();
+// 光帶：沿著一串點疊上霧狀光點，頭濃尾淡，沒有任何硬邊
+const MIST = {};
+function mist(rgb) {
+  if (MIST[rgb]) return MIST[rgb];
+  const c = document.createElement('canvas'); c.width = c.height = 64; const x = c.getContext('2d'), gr = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  for (let i = 0; i <= 8; i++) gr.addColorStop(i / 8, `rgba(${rgb},${Math.max(0, Math.exp(-((i / 8) ** 2) * 4.5) - .011)})`);
+  x.fillStyle = gr; x.fillRect(0, 0, 64, 64); return MIST[rgb] = c;
+}
+function ribbon(pts, width, rgb, alpha = 1) {      // pts 由尾到頭
+  const n = pts.length - 1, art = mist(rgb), keep = ctx.globalAlpha;
+  pts.forEach((p, i) => { const k = i / n, e = Math.sin(Math.PI * Math.min(1, k * .5 + .02)) * Math.min(1, (1 - k) * 6 + .35), z = width * (.7 + e * 1.1); ctx.globalAlpha = keep * alpha * e * .5; ctx.drawImage(art, p.x - z, p.y - z, z * 2, z * 2); });
+  ctx.globalAlpha = keep;
+}
+function smooth(q) {                   // 用二次曲線連成封閉的平滑外形
+  const m = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], n = q.length; ctx.moveTo(...m(q[n - 1], q[0]));
+  for (let i = 0; i < n; i++) ctx.quadraticCurveTo(...q[i], ...m(q[i], q[(i + 1) % n]));
+  ctx.closePath();
+}
+function wave(x, y, r, amp, t, width, rgb, alpha = 1) {      // 像水面一樣緩緩起伏的光環
+  const q = Array.from({ length: 40 }, (_, i) => { const a = i / 40 * Math.PI * 2, R = r + amp * (Math.sin(a * 3 + t / 310) * .6 + Math.sin(a * 5 - t / 230) * .4); return [x + Math.cos(a) * R, y + Math.sin(a) * R]; });
+  for (const [k, c, o] of [[7, rgb, .07], [4.6, rgb, .1], [2.8, rgb, .14], [1.4, rgb, .2]]) { ctx.strokeStyle = `rgba(${c},${o * alpha})`; ctx.lineWidth = width * k; ctx.beginPath(); smooth(q); ctx.stroke(); }
+}
+function swirl(x, y, r, n, t, colors, turn = 2.6, flat = 1) {      // 在球裡往中心流動的霧狀光流
+  for (let j = 0; j < n; j++) {
+    const a0 = j / n * Math.PI * 2 + t / 420, breathe = 1 + Math.sin(t / 380 + j * 1.9) * .15, pts = [];
+    for (let i = 0; i <= 18; i++) { const k = i / 18, R = r * breathe * (1 - k * .75), a = a0 + k * turn; pts.push({ x: x + Math.cos(a) * R, y: y + Math.sin(a) * R * flat }); }
+    ribbon(pts, r * .2, colors[j % colors.length], .7);
   }
 }
-function jagRing(x, y, r, amp, seed, width, color) {
-  ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath();
-  for (let i = 0; i <= 48; i++) { const a = i / 48 * Math.PI * 2, q = r + (rnd(seed + i % 48) - .5) * amp; ctx.lineTo(x + Math.cos(a) * q, y + Math.sin(a) * q); }
-  ctx.stroke();
-}
-function motes(x, y, r, n, t, colors, seed = 0) {             // 被吸進光球的粒子，拖著短尾巴
+function motes(x, y, r, n, t, kinds, seed = 0) {             // 柔光粒子沿著弧線飄進光球
   for (let i = 0; i < n; i++) {
-    const life = 500 + rnd(i + seed) * 500, k = ((t + rnd(i * 3 + seed) * life) % life) / life, a = rnd(i * 7 + seed) * 6.283 + k * 2.2, d = r * (2.4 * (1 - k) + .25), d2 = d + r * .32 * (1 - k * .5);
-    ctx.globalAlpha = Math.sin(k * Math.PI); ctx.strokeStyle = colors[i % colors.length]; ctx.lineWidth = r * .055 * (1 + rnd(i));
-    ctx.beginPath(); ctx.moveTo(x + Math.cos(a) * d, y + Math.sin(a) * d); ctx.lineTo(x + Math.cos(a - .16) * d2, y + Math.sin(a - .16) * d2); ctx.stroke();
+    const life = 900 + rnd(i + seed) * 900, k = ((t + rnd(i * 3 + seed) * life) % life) / life, a = rnd(i * 7 + seed) * 6.283 + k * k * 3.4, d = r * (2.5 * (1 - k) ** 1.3 + .2), z = r * (.09 + rnd(i * 5) * .11) * (1 - k * .4);
+    ctx.globalAlpha = Math.sin(k * Math.PI) * .9; glow(kinds[i % kinds.length], x + Math.cos(a) * d, y + Math.sin(a) * d, z);
   }
   ctx.globalAlpha = 1;
 }
-function orb(kind, x, y, r, t, tint, seed) {                  // 紅／藍光球：光暈脈動、雙橢圓軌道、小閃電
-  const pulse = 1 + Math.sin(t / 70 + seed) * .07;
-  halo(kind, x, y, r * 2.3); glow(kind, x, y, r * 1.5 * pulse);
-  ctx.strokeStyle = tint; ctx.lineWidth = r * .06; ctx.globalAlpha = .85;
-  for (const s of [1, -1]) { ctx.beginPath(); ctx.ellipse(x, y, r * 1.15, r * .36, t / 260 * s + seed, 0, 5); ctx.stroke(); }
-  ctx.globalAlpha = 1;
-  const f = Math.floor(t / 60);
-  for (let i = 0; i < 2; i++) { const a = rnd(f + i * 9 + seed) * 6.283; bolt(x, y, x + Math.cos(a) * r * 1.3, y + Math.sin(a) * r * 1.3, r * .3, f + i * 20 + seed, r * .03, tint); }
+function plasma(kind, x, y, r, t, seed = 0) {                 // 球體：飽滿的光球，幾團光在裡面緩慢流動，輪廓柔軟
+  const [body, light] = { blue: ['30,95,255', '150,200,255'], red: ['255,35,50', '255,170,160'], purple: ['150,45,255', '225,165,255'] }[kind], keep = ctx.globalAlpha;
+  const puff = (rgb, px, py, z, o) => { ctx.globalAlpha = keep * o; ctx.drawImage(mist(rgb), px - z, py - z, z * 2, z * 2); };
+  puff(body, x, y, r * 1.75, 1); puff(body, x, y, r * 1.3, .8);
+  for (let i = 0; i < 5; i++) { const a = t / (430 + i * 110) * (i % 2 ? -1 : 1) + i * 1.3 + seed, o = r * (.4 + .12 * Math.sin(t / 340 + i)); puff(light, x + Math.cos(a) * o, y + Math.sin(a) * o, r * .62, .5); }
+  const q = r * (.62 + Math.sin(t / 260 + seed) * .05); puff('255,255,255', x, y, q, 1); puff('255,255,255', x, y, q * .6, .9);
+  ctx.globalAlpha = keep;
+}
+function orb(kind, x, y, r, t, rgb, seed) {                   // 紅／藍光球
+  halo(kind, x, y, r * 2.4); plasma(kind, x, y, r * 1.1, t, seed); swirl(x, y, r * 1.5, 3, t + seed * 400, [rgb]);
 }
 function drawSkill(map, u, side, t, x, y, w, h) {
   const v = skill.view, st = skill.state; if (!v || st === 'IDLE') return;
   const age = t - skill.at, at = (px, py) => { const q = map({ x: px, y: py }); return { x: q.x - side * u, y: q.y }; };
-  const a = at(v.ax, v.ay), b = at(v.bx, v.by), c = at(v.cx, v.cy), S = clamp(v.size * map.s, u * 9, u * 34), grow = 1 - (1 - clamp(age / 260, 0, 1)) ** 3, f = Math.floor(t / 55);
+  const a = at(v.ax, v.ay), b = at(v.bx, v.by), c = at(v.cx, v.cy), S = clamp(v.size * map.s, u * 9, u * 34), grow = 1 - (1 - clamp(age / 420, 0, 1)) ** 3;
   ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  const BL = '90,155,255', RD = '255,80,90', PU = '190,100,255', LI = '232,190,255';
   if (st === 'BLUE') {
-    const r = S * .3 * grow; orb('blue', a.x, a.y, r, t, '#5fa8ff', 1); motes(a.x, a.y, r, 14, t, ['#5fa8ff', '#c8e2ff']);
+    const r = S * .3 * grow; motes(a.x, a.y, r, 14, t, ['blue']); orb('blue', a.x, a.y, r, t, BL, 1);
   } else if (st === 'RED_AND_BLUE') {
     const r = S * .3, rr = r * grow;
-    orb('blue', a.x, a.y, r, t, '#5fa8ff', 1); orb('red', b.x, b.y, rr, t, '#ff6a6a', 4);
-    motes(a.x, a.y, r, 10, t, ['#5fa8ff', '#c8e2ff']); motes(b.x, b.y, rr, 10, t, ['#ff5a5a', '#ffd0c8'], 50);
-    bolt(a.x, a.y, b.x, b.y, S * .16, f, S * .012, 'rgba(190,90,255,.7)');                 // 兩球互相吸引的電弧
+    halo('purple', (a.x + b.x) / 2, (a.y + b.y) / 2, dist(a, b) * .6);
+    motes(a.x, a.y, r, 10, t, ['blue']); motes(b.x, b.y, rr, 10, t, ['red'], 50); orb('blue', a.x, a.y, r, t, BL, 1); orb('red', b.x, b.y, rr, t, RD, 4);
+    const L = dist(a, b) || 1, nx = (a.y - b.y) / L, ny = (b.x - a.x) / L;                       // 兩球之間流動的光帶
+    for (const [rgb, ph] of [[BL, 0], [PU, 2.1], [RD, 4.2]]) ribbon(Array.from({ length: 21 }, (_, i) => { const k = i / 20, o = Math.sin(k * Math.PI) * Math.sin(k * 5 - t / 210 + ph) * S * .17; return { x: a.x + (b.x - a.x) * k + nx * o, y: a.y + (b.y - a.y) * k + ny * o }; }), S * .075, rgb, .9 * grow);
   } else if (st === 'MERGING') {
-    // 兩球繞著中心越轉越快、越靠越近，拖出紅藍螺旋光弧
-    const k = clamp(age / SKILL.mergeTime, 0, 1), m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, pos = q => { const R = S * .62 * (1 - q) ** .8 + S * .05, th = q * q * 17; return [R, th]; };
-    halo('purple', m.x, m.y, S * 1.25);
-    for (const [kind, col, off] of [['blue', '70,140,255', 0], ['red', '255,60,70', Math.PI]]) {
-      for (let i = 0; i < 16; i++) {
-        const q0 = Math.max(0, k - i * .028), q1 = Math.max(0, k - (i + 1) * .028), [R0, h0] = pos(q0), [R1, h1] = pos(q1);
-        ctx.strokeStyle = `rgba(${col},${.9 * (1 - i / 16)})`; ctx.lineWidth = S * .13 * (1 - i / 16) + 1;
-        ctx.beginPath(); ctx.moveTo(m.x + Math.cos(h0 + off) * R0, m.y + Math.sin(h0 + off) * R0 * .8); ctx.lineTo(m.x + Math.cos(h1 + off) * R1, m.y + Math.sin(h1 + off) * R1 * .8); ctx.stroke();
-      }
-      const [R, th] = pos(k); glow(kind, m.x + Math.cos(th + off) * R, m.y + Math.sin(th + off) * R * .8, S * .34);
+    // 兩球繞著中心越轉越快、越靠越近，拖出紅藍兩道滑順的弧光
+    const k = clamp(age / SKILL.mergeTime, 0, 1), m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, pos = (q, off) => { const R = S * .62 * (1 - q) ** .8 + S * .05, th = q * q * 13 + off; return { x: m.x + Math.cos(th) * R, y: m.y + Math.sin(th) * R * .85 }; };
+    halo('purple', m.x, m.y, S * 1.25); motes(m.x, m.y, S * .5, 22, t * 1.3, ['blue', 'red', 'purple']);
+    for (const [kind, rgb, off] of [['blue', BL, 0], ['red', RD, Math.PI]]) {
+      ribbon(Array.from({ length: 30 }, (_, i) => pos(Math.max(0, k - .42 * (1 - i / 29)), off)), S * .2, rgb);
+      const c = pos(k, off); plasma(kind, c.x, c.y, S * .27, t, off);
     }
-    glow('purple', m.x, m.y, S * 1.1 * k * k); motes(m.x, m.y, S * .5, 26, t * 1.4, ['#5fa8ff', '#ff5a5a', '#d58cff']);
-    for (let i = 0; i < 3; i++) { const q = rnd(f + i) * 6.283; bolt(m.x, m.y, m.x + Math.cos(q) * S * .8, m.y + Math.sin(q) * S * .8, S * .2, f + i * 11, S * .012, i % 2 ? '#ff6a6a' : '#5fa8ff'); }
+    ctx.globalAlpha = k; plasma('purple', m.x, m.y, S * .5 * k, t); ctx.globalAlpha = 1;
   } else {
-    const wind = st === 'RELEASE' ? clamp(age / SKILL.delay, 0, 1) : 0, coil = st === 'COILED' || wind > 0, shake = coil ? S * (.035 + wind * .09) : S * .012, X = c.x + (rnd(f) - .5) * shake, Y = c.y + (rnd(f + 5) - .5) * shake;
-    const r = S * .46 * (coil ? .78 : 1) * (wind < .75 ? 1 - wind * .6 : .55 + (wind - .75) * 2.6) * (1 + Math.sin(t / 60) * .05), burst = coil ? 1 : clamp(age / 420, 0, 1);
-    halo('purple', X, Y, r * 3.4); halo('purple', X, Y, r * 2);
-    for (let i = 0; i < 14; i++) {                            // 旋轉的細長光芒
-      const q = i / 14 * 6.283 + t / 1500, L = r * (2.1 + 1.3 * rnd(i + Math.floor(t / 110))), n = r * .07;
-      ctx.fillStyle = 'rgba(190,90,255,.32)'; ctx.beginPath(); ctx.moveTo(X - Math.sin(q) * n, Y + Math.cos(q) * n); ctx.lineTo(X + Math.cos(q) * L, Y + Math.sin(q) * L); ctx.lineTo(X + Math.sin(q) * n, Y - Math.cos(q) * n); ctx.fill();
-    }
-    glow('purple', X, Y, r * 1.9);
-    for (let i = 0; i < 3; i++) { const k = (t / 900 + i / 3) % 1; ctx.globalAlpha = (1 - k) * .9; jagRing(X, Y, r * (.9 + k * 2), r * .13, f + i * 60, r * .05, '#e2a6ff'); }      // 向外擴散的光環
-    ctx.globalAlpha = .9; ctx.lineWidth = r * .05;
-    for (let i = 0; i < 3; i++) { ctx.strokeStyle = ['#7ab0ff', '#ff7a8a', '#e9c0ff'][i]; ctx.beginPath(); ctx.ellipse(X, Y, r * 1.45, r * .4, t / 420 * (i % 2 ? -1 : 1) + i * 1.05, t / 200, t / 200 + 4.4); ctx.stroke(); }
-    ctx.globalAlpha = 1; motes(X, Y, r, coil ? 40 : 28, t * (coil ? 1.8 : 1), ['#d58cff', '#fff', '#8d7bff']);
-    for (let i = 0; i < (coil ? 6 : 4); i++) { const q = rnd(f * 3 + i) * 6.283, L = r * (1.3 + rnd(f + i) * 1.1); bolt(X, Y, X + Math.cos(q) * L, Y + Math.sin(q) * L, r * .35, f + i * 17, r * .03, '#c070ff'); }
-    ctx.fillStyle = '#fff'; ctx.beginPath(); for (let i = 0; i < 16; i++) { const q = i / 16 * 6.283 + t / 300, R = r * (i % 2 ? .26 : .5 + rnd(i + f) * .14); ctx.lineTo(X + Math.cos(q) * R, Y + Math.sin(q) * R); } ctx.fill();   // 耀眼的白色核心
-    if (burst < 1) { ctx.globalAlpha = 1 - burst; jagRing(X, Y, r * (1 + burst * 4.5), r * .2, 9, r * .16, '#fff'); glow('purple', X, Y, r * (3 + burst * 3)); ctx.globalAlpha = 1; }       // 融合完成的衝擊環
+    const wind = st === 'RELEASE' ? clamp(age / SKILL.delay, 0, 1) : 0, coil = st === 'COILED' || wind > 0, sway = S * (.015 + wind * .03), X = c.x + Math.sin(t / 90) * sway, Y = c.y + Math.cos(t / 73) * sway;
+    const e = wind * wind * (3 - 2 * wind), r = S * .46 * (coil ? .82 : 1) * (1 - e * .42 + Math.max(0, wind - .85) * 3.2) * (1 + Math.sin(t / 240) * .04), burst = coil ? 1 : clamp(age / 700, 0, 1), spin = t * (coil ? 1.5 + wind * .4 : 1);
+    halo('purple', X, Y, r * 3.5); halo('purple', X, Y, r * 2.1);
+    for (let i = 0; i < 3; i++) { const k = (t / 1700 + i / 3) % 1; wave(X, Y, r * (1 + k * 1.9), r * .07 * (1 + k), t + i * 700, r * .045, PU, Math.sin(k * Math.PI) * .8); }      // 向外擴散的光環
+    motes(X, Y, r, coil ? 34 : 26, spin, ['purple', 'purple', 'blue', 'red']);
+    plasma('purple', X, Y, r * 1.35, t); swirl(X, Y, r * 1.9, 4, spin, [PU, BL, PU, RD], 3.1);
+    if (burst < 1) { const o = 1 - (1 - burst) ** 3; wave(X, Y, r * (1 + o * 3.6), r * .1, t, r * .1 * (1 - burst * .5), LI, 1 - burst); ctx.globalAlpha = (1 - burst) * .8; glow('purple', X, Y, r * (2.4 + o * 2)); ctx.globalAlpha = 1; }       // 融合完成的光波
     // 只染畫面邊緣，中央保持清楚
     ctx.globalCompositeOperation = 'source-over'; ctx.translate(x + w / 2, y + h / 2); ctx.scale(w / 2, h / 2);
     const gr = ctx.createRadialGradient(0, 0, .8, 0, 0, 1.4); gr.addColorStop(0, 'rgba(150,40,255,0)'); gr.addColorStop(1, `rgba(150,40,255,${coil ? .55 : .38})`); ctx.fillStyle = gr; ctx.fillRect(-1, -1, 2, 2);
   }
   ctx.restore();
 }
-// 發射：從手飛向目標 → 黑白反轉 → 紫色閃光、放射光束、電環與黑色碎片，再漸淡
+// 發射：從手飛向目標 → 黑白反轉 → 紫色閃光、放射光束、光環與黑色碎片，再漸淡
 function drawPurple(map, s, u, side, t, x, y, w, h) {
   const f = fx.purple, age = f ? t - f.t : 1e9, A = SKILL.flight, F = A + SKILL.invert; if (age > F + 830) return;
   const from = map(f.from), to = map(f.to), S = clamp(f.size * s, u * 9, u * 34), far = Math.hypot(w, h), fr = Math.floor(t / 45);
@@ -1357,19 +1363,14 @@ function drawPurple(map, s, u, side, t, x, y, w, h) {
     const at = (q, o = 0) => ({ x: from.x + (to.x - from.x) * q + nx * o, y: from.y + (to.y - from.y) * q + ny * o }), big = q => S * (.8 - .45 * q), tail = Math.min(k, .55), p = at(k), R = big(k);
     for (let i = 12; i >= 0; i--) { const q = k - tail * i / 12, c = at(q); ctx.globalAlpha = .75 * (1 - i / 13); halo('purple', c.x, c.y, big(q) * (1.7 - i * .08)); }
     ctx.globalCompositeOperation = 'lighter';
-    for (let i = 12; i >= 0; i--) { const q = k - tail * i / 12, c = at(q); ctx.globalAlpha = .55 * (1 - i / 13); glow('purple', c.x, c.y, big(q) * (1.2 - i * .07)); }
+    for (let i = 16; i >= 0; i--) { const q = k - tail * i / 16, c = at(q); ctx.globalAlpha = .3 * (1 - i / 17); glow('purple', c.x, c.y, big(q) * (1.25 - i * .055)); }
     ctx.globalAlpha = 1;
-    for (const [col, ph] of [['90,150,255', 0], ['255,80,90', Math.PI]]) for (let i = 0; i < 26; i++) {
-      const q0 = k - tail * i / 26, q1 = k - tail * (i + 1) / 26, w0 = q => Math.sin(q * 26 - t / 45 + ph) * big(q) * .75, a = at(q0, w0(q0)), b = at(q1, w0(q1));
-      ctx.strokeStyle = `rgba(${col},${.95 * (1 - i / 26)})`; ctx.lineWidth = R * .16 * (1 - i / 30); ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-    }
-    const back = at(Math.max(0, k - tail)); bolt(back.x, back.y, p.x, p.y, R * .8, fr, u * .35, 'rgba(200,110,255,.8)');
-    for (let i = 0; i < 18; i++) { const q = rnd(i + f.seed) * k, o = (rnd(i * 3 + f.seed) - .5) * big(q) * (1.4 + (k - q) * 5), c = at(q, o); ctx.globalAlpha = clamp(1 - (k - q) * 1.6, 0, 1); ctx.fillStyle = i % 3 ? '#d79bff' : '#fff'; ctx.beginPath(); ctx.arc(c.x, c.y, u * (.25 + rnd(i * 7) * .5), 0, 7); ctx.fill(); }      // 灑落的光點
-    ctx.globalAlpha = 1; glow('purple', p.x, p.y, R * 1.9); jagRing(p.x, p.y, R * 1.05, R * .22, fr, R * .08, '#efd0ff');
-    for (let i = 0; i < 4; i++) { const q = rnd(fr + i) * 6.283; bolt(p.x, p.y, p.x + Math.cos(q) * R * 1.7, p.y + Math.sin(q) * R * 1.7, R * .4, fr + i * 13, R * .035, '#c070ff'); }
-    const out = 1 - clamp(age / 220, 0, 1); if (out) { ctx.globalAlpha = out; jagRing(from.x, from.y, S * (1.9 - out * 1.4), S * .15, 3, S * .08, '#e2a6ff'); }      // 離手瞬間的衝擊環
+    for (const [rgb, ph, wd] of [['90,155,255', 0, .15], ['255,80,90', 3.14, .15], ['214,150,255', 1.57, .22]]) ribbon(Array.from({ length: 40 }, (_, i) => { const j = i / 39, q = k - tail * (1 - j); return at(q, Math.sin(q * 15 - t / 80 + ph) * big(q) * .62 * (1 - j * .55)); }), R * wd * 1.5, rgb, .9);
+    for (let i = 0; i < 20; i++) { const q = rnd(i + f.seed) * k, o = (rnd(i * 3 + f.seed) - .5) * big(q) * (1.2 + (k - q) * 4), c = at(q, o); ctx.globalAlpha = clamp(1 - (k - q) * 1.6, 0, 1); glow('purple', c.x, c.y, u * (1 + rnd(i * 7) * 1.8)); }      // 飄散的光點
+    ctx.globalAlpha = 1; plasma('purple', p.x, p.y, R * 1.05, t); swirl(p.x, p.y, R * 1.35, 3, t * 1.6, ['190,100,255', '232,190,255'], 2.8);
+    const out = 1 - clamp(age / 320, 0, 1); if (out) wave(from.x, from.y, S * (2.1 - out * 1.5), S * .06, t, S * .07, '226,166,255', out);      // 離手瞬間的光波
   } else if (age < F) {                        // 抵達：黑白反轉，黑色球體在目標上膨脹
-    const k = (age - A) / SKILL.invert, r = S * (.38 + .5 * k) * (1 + Math.sin(t / 25) * .04);
+    const k = (age - A) / SKILL.invert, r = S * (.38 + .5 * k) * (1 + Math.sin(t / 90) * .03);
     ctx.globalCompositeOperation = 'saturation'; ctx.fillStyle = '#808080'; ctx.fillRect(x, y, w, h);
     ctx.globalCompositeOperation = 'difference'; ctx.fillStyle = '#fff'; ctx.fillRect(x, y, w, h);
     ctx.globalCompositeOperation = 'overlay'; ctx.fillStyle = 'rgba(0,0,0,.55)'; ctx.fillRect(x, y, w, h);
@@ -1382,7 +1383,7 @@ function drawPurple(map, s, u, side, t, x, y, w, h) {
     rays(to, far, 40, f.seed + fr, u * 2.2, 'rgba(214,120,255,.5)', .06 + k * .5, 1); rays(to, far, 18, f.seed + fr * 2, u, 'rgba(255,255,255,.65)', .1 + k * .6, 1);
     glow('purple', to.x, to.y, far * (.55 - k * .35)); glow('purple', to.x, to.y, far * (.32 - k * .26));
     const R = far * (.12 + (1 - (1 - k) ** 2) * .6);
-    jagRing(to.x, to.y, R, u * 5, fr, u * 1.7, '#c45cff'); jagRing(to.x, to.y, R, u * 5, fr, u * .6, '#fff');
+    wave(to.x, to.y, R, u * 1.6, t, u * 1.5, '205,110,255');
     ctx.globalCompositeOperation = 'source-over'; ctx.fillStyle = '#0d0214';
     for (let i = 0; i < 26; i++) {
       const a = rnd(i + f.seed) * 6.283, d = far * (.07 + (.15 + rnd(i * 5) * .55) * (1 - (1 - k) ** 2)), z = u * (1 + rnd(i * 9) * 2.4), q = a + k * 6 * (rnd(i * 2) - .5), X = to.x + Math.cos(a) * d, Y = to.y + Math.sin(a) * d + k * k * u * 12;
