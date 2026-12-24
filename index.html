@@ -739,11 +739,12 @@ const skillBusy = () => skill.lock || !['IDLE', 'BLUE'].includes(skill.state);  
 function setSkill(state, t = now()) {
   if (state === skill.state) return;
   skill.state = state; skill.at = t; skill.held = {};
+  send({ type: 'CHARGE', state, round: game.round });
   if (state === 'IDLE') skill.pts = skill.view = null;
   else sound({ BLUE: 'blue', RED_AND_BLUE: 'red', MERGING: 'merge', PURPLE_CHARGED: 'charged', COILED: 'coil', RELEASE: 'release' }[state]);
   hum(state);
 }
-function resetSkill() { setSkill('IDLE'); skill.firedAt = -1e9; skill.lock = false; }
+function resetSkill() { clearIncoming(); setSkill('IDLE'); skill.firedAt = -1e9; skill.lock = false; }
 function heldFor(key, on, ms, t) {
   if (!on) { skill.held[key] = 0; return false; }
   skill.held[key] ||= t; return t - skill.held[key] >= ms;
@@ -831,6 +832,7 @@ function fire(source, at = aimNow()) {
   sound(game.weapon);
   const missed = shots.filter(q => !q.hit);
   missed.forEach(q => addHole(q, game.weapon)); if (missed.length) sound('impact');
+  send({ type: 'SHOT', weapon: game.weapon, hit: !!part, round: game.round });
   if (part) landHit(game.weapon, part, shots.find(q => q.hit));
 }
 // 紫球：自動瞄準。看得到對手就鎖定胸口、一定命中；沒有對手就飛向畫面正中央，不留彈孔
@@ -840,6 +842,7 @@ function firePurple() {
   const t = now(), W = video.videoWidth || 1280, H = video.videoHeight || 720, v = skill.view, foe = vision.foe && t - vision.foe.t < SKILL.lockOn ? vision.foe : null;
   setSkill('IDLE'); skill.firedAt = t; skill.lock = true;
   fx.purple = { t, from: v ? { x: v.cx, y: v.cy } : { x: W / 2, y: H * .9 }, to: foe ? chest(foe) : { x: W / 2, y: H / 2 }, hit: !!foe, landed: false, round: game.round, size: v?.size || H * .2, seed: Math.random() * 100 };
+  send({ type: 'SHOT', weapon: 'purple', hit: !!foe, round: game.round });
   sound('purple'); navigator.vibrate?.(120);
 }
 function flyPurple(t) {          // 飛行途中持續追著對手；抵達的瞬間扣血
@@ -933,6 +936,8 @@ function holeAt(h, M) {
 /* ───────────────────────── 7. Net (PeerJS) ─────────────────────────
    DataConnection 傳送 JSON：
      HIT       {damage, weapon, n, round}  我打中對手 → 對手扣自己的血、閃紅光
+     SHOT      {weapon, hit, round}     我開槍了（不論有沒有打中）→ 對手看到彈道飛來
+     CHARGE    {state, round}           我的集氣階段 → 對手看到我手上的光球
      HP_UPDATE {hp, ack, round}         扣血後回報（ack＝哪一發） → 更新攻擊方看到的頭頂血條
      GAME_OVER {round}                  我的血量歸零 → 對手獲勝
      REMATCH   {round}                  再玩一次 → 雙方血量重置為 100，重新倒數
@@ -1029,6 +1034,8 @@ function receive(m) {
       if (w && current && (game.phase === 'playing' || game.phase === 'countdown')) takeHit(m.weapon, m.n);
       break;
     }
+    case 'SHOT': if (current && Object.hasOwn(WEAPONS, m.weapon)) foeShot(m.weapon, m.hit === true); break;
+    case 'CHARGE': if (current && ['IDLE', 'BLUE', 'RED_AND_BLUE', 'MERGING', 'PURPLE_CHARGED', 'COILED', 'RELEASE'].includes(m.state)) foeCharge(m.state); break;
     case 'HP_UPDATE': 
       if (!current || !Number.isFinite(m.hp)) break;
       net.pending = net.pending.filter(q => q.n > m.ack);
@@ -1123,6 +1130,7 @@ function drawEye(x, y, w, h, side, t) {
     if (own) bones(own.p, HAND_LINES, map, 'rgba(141,255,158,.8)', u);
   }
   drawShot(map, s, u, side, t);
+  drawIncoming(map, u, side, t, x, y, w, h);
   drawSkill(map, u, side, t, x, y, w, h); drawPurple(map, s, u, side, t, x, y, w, h);      // 畫在 HUD 之前，命中標記與血量不會被閃光蓋住
   if (foe && !['over', 'offline'].includes(game.phase)) hpBar(map(foe.top), clamp(foe.size * s * 1.3, u * 22, u * 46), game.foe, u, side);
   const late = settings.aimMode === 'card' && canPress();      // 要瞄準按鈕，標記得畫在按鈕上面
@@ -1329,10 +1337,10 @@ function plasma(kind, x, y, r, t, seed = 0) {                 // 球體：飽滿
 function orb(kind, x, y, r, t, rgb, seed) {                   // 紅／藍光球
   halo(kind, x, y, r * 2.4); plasma(kind, x, y, r * 1.1, t, seed); swirl(x, y, r * 1.5, 3, t + seed * 400, [rgb]);
 }
-function drawSkill(map, u, side, t, x, y, w, h) {
-  const v = skill.view, st = skill.state; if (!v || st === 'IDLE') return;
-  const age = t - skill.at, at = (px, py) => { const q = map({ x: px, y: py }); return { x: q.x - side * u, y: q.y }; };
-  const a = at(v.ax, v.ay), b = at(v.bx, v.by), c = at(v.cx, v.cy), S = clamp(v.size * map.s, u * 9, u * 34), grow = 1 - (1 - clamp(age / 420, 0, 1)) ** 3;
+function drawSkill(map, u, side, t, x, y, w, h, sk = skill) {
+  const v = sk.view, st = sk.state; if (!v || st === 'IDLE') return;
+  const age = t - sk.at, at = (px, py) => { const q = map({ x: px, y: py }); return { x: q.x - side * u, y: q.y }; };
+  const a = at(v.ax, v.ay), b = at(v.bx, v.by), c = at(v.cx, v.cy), S = clamp(v.size * map.s, u * (sk.foe ? 5 : 9), u * (sk.foe ? 24 : 34)), grow = 1 - (1 - clamp(age / 420, 0, 1)) ** 3;
   ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   const BL = '90,155,255', RD = '255,80,90', PU = '190,100,255', LI = '232,190,255';
   if (st === 'BLUE') {
@@ -1361,6 +1369,7 @@ function drawSkill(map, u, side, t, x, y, w, h) {
     plasma('purple', X, Y, r * 1.35, t); swirl(X, Y, r * 1.9, 4, spin, [PU, BL, PU, RD], 3.1);
     if (burst < 1) { const o = 1 - (1 - burst) ** 3; wave(X, Y, r * (1 + o * 3.6), r * .1, t, r * .1 * (1 - burst * .5), LI, 1 - burst); ctx.globalAlpha = (1 - burst) * .8; glow('purple', X, Y, r * (2.4 + o * 2)); ctx.globalAlpha = 1; }       // 融合完成的光波
     // 只染畫面邊緣，中央保持清楚
+    if (sk.foe) return ctx.restore();
     ctx.globalCompositeOperation = 'source-over'; ctx.translate(x + w / 2, y + h / 2); ctx.scale(w / 2, h / 2);
     const gr = ctx.createRadialGradient(0, 0, .8, 0, 0, 1.4); gr.addColorStop(0, 'rgba(150,40,255,0)'); gr.addColorStop(1, `rgba(150,40,255,${coil ? .55 : .38})`); ctx.fillStyle = gr; ctx.fillRect(-1, -1, 2, 2);
   }
@@ -1413,6 +1422,72 @@ function rays(p, far, n, seed, width, color, r0, r1) {        // 從準心向外
     ctx.moveTo(p.x + c * d0, p.y + s * d0); ctx.lineTo(p.x + c * d1 - s * q, p.y + s * d1 + c * q); ctx.lineTo(p.x + c * d1 + s * q, p.y + s * d1 - c * q); ctx.closePath();
   }
   ctx.fill();
+}
+/* 對手的攻擊：對方開槍、集氣、發射時會通知我，從鏡頭看到的對手手上畫出火光、彈道與光球。
+   純粹是視覺，命中仍由開槍的人判定。看不到對手時不知道方向，只在畫面四周亮一圈 */
+const incoming = { shots: [], charge: 'IDLE', view: null, at: 0, purple: null };
+const clearIncoming = () => Object.assign(incoming, { shots: [], charge: 'IDLE', view: null, purple: null });
+function foeHand() {          // 對手舉得較高的那隻手；看不清楚就用胸口
+  const foe = vision.foe && now() - vision.foe.t < SKILL.lockOn ? vision.foe : null; if (!foe) return null;
+  const seen = [[15, 19], [16, 20]].filter(([a]) => foe.p[a].v > .35).sort((a, b) => foe.p[a[0]].y - foe.p[b[0]].y)[0];
+  const q = seen ? foe.p[seen[1]].v > .35 ? foe.p[seen[1]] : foe.p[seen[0]] : chest(foe);
+  return { x: q.x, y: q.y, size: foe.size };
+}
+const showIncoming = () => game.phase === 'playing' || game.phase === 'ready';
+function foeShot(weapon, hit) {
+  if (!showIncoming()) return;
+  const shot = { t: now(), weapon, hit, from: foeHand(), seed: Math.random() * 100 };
+  if (weapon === 'purple') { incoming.charge = 'IDLE'; incoming.purple = shot; sound('purpleIn'); return; }
+  incoming.shots.push(shot); if (incoming.shots.length > 6) incoming.shots.shift();
+  sound(hit ? 'shotIn' : 'whizz');
+}
+function foeCharge(state) {
+  if (!showIncoming() || state === incoming.charge) return;
+  incoming.charge = state; incoming.at = now(); incoming.view = null;
+  if (state === 'MERGING') sound('chargeIn');
+}
+function drawIncoming(map, u, side, t, x, y, w, h) {
+  if (!showIncoming()) return;
+  const cx = x + w / 2, cy = y + h / 2, at = q => { const p = map(q); return { x: p.x - side * u * .4, y: p.y }; };
+  const edge = (rgb, o) => {      // 不知道對手在哪：四周淡淡亮一圈
+    ctx.save(); ctx.translate(cx, cy); ctx.scale(w / 2, h / 2); const gr = ctx.createRadialGradient(0, 0, .95, 0, 0, 1.42);
+    gr.addColorStop(0, `rgba(${rgb},0)`); gr.addColorStop(1, `rgba(${rgb},${o})`); ctx.fillStyle = gr; ctx.fillRect(-1, -1, 2, 2); ctx.restore();
+  };
+  // 落點：打中時掠過畫面下方，沒打中就從左右兩側飛出去，都不經過正中央
+  const goal = (f, i = 0) => { const a = rnd(f.seed + i * 3), s = rnd(f.seed) > .5 ? 1 : -1; return f.hit ? { x: cx + (a - .5) * w * .3, y: y + h * 1.12 } : { x: cx + s * w * (.62 + a * .2), y: cy + (rnd(f.seed + i * 5) - .35) * h * .7 }; };
+  ctx.save(); ctx.lineCap = 'round';
+  for (const f of incoming.shots) {
+    const age = t - f.t; if (age > 380) continue;
+    if (!f.from) { edge('255,170,90', .4 * (1 - age / 380)); continue; }
+    const p = at(f.from), z = clamp(f.from.size * map.s * .35, u * 3, u * 10), many = f.weapon === 'shotgun', T = 230;
+    ctx.globalCompositeOperation = 'lighter';
+    if (age < 150) { const k = 1 - age / 150, r = z * (many ? 1.7 : 1.15) * (.6 + k * .4); ctx.globalAlpha = k; halo('red', p.x, p.y, r * 1.1); ctx.drawImage(mist('255,190,90'), p.x - r, p.y - r, r * 2, r * 2); ctx.drawImage(mist('255,255,255'), p.x - r * .45, p.y - r * .45, r * .9, r * .9); }      // 槍口火光
+    for (let i = 0; i < (many ? 7 : 1); i++) {
+      const e = goal(f, i), k1 = clamp(age / T, 0, 1) ** 2, k0 = clamp((age - 80) / T, 0, 1) ** 2; if (k0 >= 1) continue;      // 越靠近越快、越粗
+      const a = { x: p.x + (e.x - p.x) * k0, y: p.y + (e.y - p.y) * k0 }, b = { x: p.x + (e.x - p.x) * k1, y: p.y + (e.y - p.y) * k1 }, wide = u * (.25 + k1 * (many ? .7 : 1.1));
+      ctx.globalCompositeOperation = 'source-over'; ctx.globalAlpha = .55; ctx.strokeStyle = 'rgb(150,30,10)'; ctx.lineWidth = wide * 2.4; ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+      ctx.globalAlpha = .95; ctx.strokeStyle = '#ffd79a'; ctx.lineWidth = wide; ctx.stroke();
+    }
+  }
+  ctx.restore();
+  if (incoming.charge !== 'IDLE') {
+    const q = foeHand();
+    if (!q) { if (t - incoming.at < 20000) edge('150,60,255', .22); }
+    else {
+      const z = q.size * .75, to = { ax: q.x - z * .3, ay: q.y - z * .2, bx: q.x + z * .3, by: q.y - z * .2, cx: q.x, cy: q.y - z * .3, size: z };
+      const v = incoming.view ??= { ...to, t }, m = 1 - Math.exp(-Math.max(0, t - v.t) / 70); for (const k in to) v[k] += (to[k] - v[k]) * m; v.t = t;
+      drawSkill(map, u, side * .4, t, x, y, w, h, { state: incoming.charge, at: incoming.at, view: v, foe: true });
+    }
+  }
+  const f = incoming.purple, age = f ? t - f.t : 1e9; if (age > SKILL.flight + 160) return;
+  if (!f.from) return edge('150,60,255', .5 * (1 - age / (SKILL.flight + 160)));
+  // 紫球朝我飛來：由小變大，抵達後淡出，紫光由受擊效果接手
+  const p = at(f.from), e = f.hit ? { x: cx, y: y + h * .86 } : goal(f), k = clamp(age / SKILL.flight, 0, 1) ** 2.2, small = clamp(f.from.size * map.s * .3, u * 3, u * 9), size = q => small + (Math.min(w, h) * .3 - small) * q, on = q => ({ x: p.x + (e.x - p.x) * q, y: p.y + (e.y - p.y) * q });
+  const c = on(k), R = size(k); ctx.save(); ctx.globalAlpha = age > SKILL.flight ? Math.max(0, 1 - (age - SKILL.flight) / 160) : 1;
+  halo('purple', c.x, c.y, R * 2); ctx.globalCompositeOperation = 'lighter';
+  for (const [rgb, ph] of [['90,155,255', 0], ['255,80,90', 3.14]]) { const L = dist(p, c) || 1, nx = -(c.y - p.y) / L, ny = (c.x - p.x) / L; ribbon(Array.from({ length: 24 }, (_, i) => { const j = i / 23, q = k * j, b = on(q), o = Math.sin(q * 14 - t / 80 + ph) * size(q) * .5 * j; return { x: b.x + nx * o, y: b.y + ny * o }; }), R * .18, rgb, .8); }
+  plasma('purple', c.x, c.y, R * .85, t); swirl(c.x, c.y, R * 1.1, 3, t * 1.6, ['190,100,255', '232,190,255'], 2.8);
+  ctx.restore();
 }
 // HUD：VR 模式收在畫面中央約 80% 範圍避開鏡片邊緣；單眼模式貼近四角
 function hud(cx, cy, u, t, w, h, side) {
@@ -1577,6 +1652,10 @@ function sound(kind) {
        tone(700, 50, .7, .3, 'square', a); tone(110, 420, .35, b - a, 'sawtooth', a);
        crack(800, 1, .5, b); crack(300, 1, .55, b); tone(95, 24, 1, 1.3, 'sine', b); tone(300, 40, .5, .8, 'square', b); crack(2400, .4, .55, b + .15); },
      purpleHurt() { noise(420, 1, .6); tone(120, 26, 1, .9); tone(700, 80, .35, .5, 'sawtooth'); },
+     shotIn() { noise(1500, .3, .2); tone(200, 60, .2, .12, 'square'); },
+     whizz() { noise(1500, .25, .18); crack(4200, .5, .2, t + .06); tone(2600, 700, .12, .2, 'sine', t + .06); },      // 子彈從旁邊飛過
+     chargeIn() { tone(140, 620, .16, .6, 'sawtooth'); tone(280, 1240, .08, .6, 'triangle'); },
+     purpleIn() { crack(900, .6, .45, t); tone(120, 900, .4, SKILL.flight / 1000, 'sawtooth'); },
      impact() { noise(2600, .22, .12); tone(2400, 700, .07, .16, 'triangle', t + .04); },
      hit() { tone(1300, 900, .3, .09, 'triangle', t + .05); },
      hurt() { tone(170, 50, .8, .3, 'sawtooth'); },
@@ -1681,7 +1760,11 @@ $('sMode').onchange = e => { settings.aimMode = e.target.value; save(); setMode(
 $('bZero').onclick = startZero;
 $('bZeroOff').onclick = () => { settings.cardDir = null; save(); $('bZeroOff').textContent = '已清除'; setTimeout(() => $('bZeroOff').textContent = '清除歸零', 1500); };
 $('sCam').onchange = async e => { settings.cam = e.target.value; save(); try { await startCamera(); vision.lastTime = -1; } catch (x) { game.notice = x.message; } };
-for (const [id, weapon] of [['bHurt', 'pistol'], ['bHurt2', 'purple']]) $(id).onclick = () => takeHit(weapon, 0, game.phase === 'playing' ? undefined : 0);
+// 單人練習沒有對手的手機，用這兩個按鈕模擬被攻擊
+for (const [id, weapon] of [['bHurt', 'pistol'], ['bHurt2', 'purple']]) $(id).onclick = () => {
+  const round = game.round, land = () => { if (game.mode === 'solo' && game.round === round && showIncoming()) takeHit(weapon, 0, game.phase === 'playing' ? undefined : 0); };
+  foeShot(weapon, true); weapon === 'purple' ? setTimeout(land, SKILL.flight) : land();
+};
 
 // 點按鈕＝準備／再玩一次；點畫面其他地方＝開槍（備援，也適用眼鏡上的觸控按鍵）
 canvas.addEventListener('pointerdown', e => {
@@ -1716,7 +1799,7 @@ function loop() {
 }
 if (/^\d{4}$/.test(params.get('room') || '')) $('room').value = params.get('room');
 setMode(); loop();
-window.__duel = { flyPurple, sound, unlockAudio, get ac() { return ac; }, get master() { return master; }, poseInput, looksHuman, onOwnHand, readFoe, foeNow, SKILL, skill, skillStep, glideSkill, readHand, firePurple, GESTURE, WEAPONS, card, readCard, solvePose, cardAim, startZero, game, vision, net, g, settings, fx, handFeatures, gestureStep, fire, aimPoint, updateAim, glideAim, aimState, ray, holes, holeAt, gyroNow };   // 主控台除錯用
+window.__duel = { setSkill, incoming, foeShot, foeCharge, chest, flyPurple, sound, unlockAudio, get ac() { return ac; }, get master() { return master; }, poseInput, looksHuman, onOwnHand, readFoe, foeNow, SKILL, skill, skillStep, glideSkill, readHand, firePurple, GESTURE, WEAPONS, card, readCard, solvePose, cardAim, startZero, game, vision, net, g, settings, fx, handFeatures, gestureStep, fire, aimPoint, updateAim, glideAim, aimState, ray, holes, holeAt, gyroNow };   // 主控台除錯用
 </script>
 </body>
 </html>
