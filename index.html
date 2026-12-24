@@ -104,7 +104,10 @@
   <label>畫面縮放（數字小，看到的範圍較大）<input id="sZoom" type="range" min="0.5" max="1.5" step="0.05"></label>
   <label>雙眼間距（影像重疊時調整）<input id="sIpd" type="range" min="-0.15" max="0.15" step="0.01"></label>
   <label>開槍手勢靈敏度<input id="sSens" type="range" min="0.6" max="1.5" step="0.05"></label>
+  <label>瞄準方式<select id="sMode"><option value="finger">手指方向（光束延伸）</option><option value="tip">指尖準星（最穩，指尖對準對手）</option></select></label>
+  <label>瞄準穩定度（越大越不抖，但反應較慢）<input id="sStab" type="range" min="0.3" max="3" step="0.1"></label>
   <label>瞄準移動幅度（標記跑太遠就調小）<input id="sAim" type="range" min="0.4" max="1.8" step="0.05"></label>
+  <label>鏡頭視角校正（轉頭時彈孔會滑動才調）<input id="sFocal" type="range" min="0.4" max="1.2" step="0.01"></label>
   <label class="row"><input id="sBones" type="checkbox">顯示 AI 骨架與手勢數值</label>
   <label class="row"><input id="sSound" type="checkbox">音效</label>
   <button id="bHurt">測試受擊（單人練習）</button>
@@ -170,10 +173,10 @@ const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0';
 const MODELS = 'https://storage.googleapis.com/mediapipe-models';
 const PEERJS = ['https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js', 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js'];   // 第二個是備援
 const MAX_HP = 100, WIN_BONUS = 10000;    // 金額只是畫面效果，不影響勝負
-// spread / tolerance 是相對於「影像高度」的比例
+// spread（散射）/ tolerance（光束半徑，碰到就算打中）是相對於「影像高度」的比例
 const WEAPONS = {
-  pistol:  { name: '手槍',   dmg: 15, cooldown: 450,  spread: 0,    tolerance: .012 },
-  shotgun: { name: '霰彈槍', dmg: 30, cooldown: 1600, spread: .15,  tolerance: .008 },
+  pistol:  { name: '手槍',   dmg: 15, cooldown: 450,  spread: 0,    tolerance: .028 },
+  shotgun: { name: '霰彈槍', dmg: 30, cooldown: 1600, spread: .15,  tolerance: .012 },
 };
 const GESTURE = {
   minHandSize: .20,     // 手的外框對角線需大於畫面高度 20%，藉此排除遠處對手的手
@@ -185,18 +188,20 @@ const GESTURE = {
 };
 const AIM = {
   distance: 3,          // 看不到對手時假設的目標距離（公尺）；看得到時由肩寬估算
-  focal: .77,           // 焦距 ÷ 影像長邊，對應一般手機主鏡頭約 66° 視角
   maxGain: 12,          // 手指幾乎橫擺時，延伸倍率的上限
   memory: 400,          // 手短暫追蹤不到時，標記保留多久 (ms)
-  minCutoff: 1, beta: 4,  // 平滑（One Euro filter）：手穩時壓抖動，手快時減少延遲
+  minCutoff: .7, beta: 3, still: .12,  // 平滑（One Euro filter）：手穩時壓抖動；速度超過 still（畫面高/秒）才放寬
+  deadZone: .006,       // 小於此距離的晃動直接忽略（× 畫面高度）
+  glide: 45,            // 兩次 AI 辨識之間，標記滑向新位置的時間常數 (ms)
 };
+const HOLES = { max: 60, distance: 3, pistol: .045, shotgun: .026, videoDelay: 60 };   // 半徑（公尺，刻意放大）、影像比感測器慢多少 (ms)
 const POSE_MEMORY = 450;  // 對手短暫被自己的手擋住時，仍沿用最後位置 (ms)
 
 /* ───────────────────────── 2. State ───────────────────────── */
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const video = $('cam'), canvas = $('view'), ctx = canvas.getContext('2d', { alpha: false });
-const settings = Object.assign({ vr: false, zoom: 1, ipd: 0, sens: 1, aim: 1, bones: true, sound: true, cam: '' },
+const settings = Object.assign({ vr: false, zoom: 1, ipd: 0, sens: 1, aim: 1, aimMode: 'finger', stab: 1, focal: .77, bones: true, sound: true, cam: '' },
   (() => { try { return JSON.parse(localStorage.arDuel || '{}'); } catch { return {}; } })());
 const save = () => { try { localStorage.arDuel = JSON.stringify(settings); } catch {} };
 
@@ -305,6 +310,7 @@ function readFoe(res, t) {
     top: { x: ears.x, y: ears.y - r * 1.5 } };
 }
 const foeNow = () => vision.foe && now() - vision.foe.t < POSE_MEMORY ? vision.foe : null;
+const focalPx = () => Math.max(video.videoWidth || 1280, video.videoHeight || 720) * settings.focal;   // .77 約為 66° 視角
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
 /* ───────────────────────── 5. Gesture ───────────────────────── */
@@ -337,42 +343,63 @@ function readHand(res, t) {
   const f = handFeatures(best.world);
   g.seenAt = t; g.trackedFrom ||= t;
   vision.own = { t, p: best.p, f };
-  updateAim(aimPoint(best.p, best.world, f.one ? 'pistol' : f.four ? 'shotgun' : game.weapon), t);
+  updateAim(aimPoint(best.p, best.world, f.one ? 'pistol' : f.four ? 'shotgun' : game.weapon, t), t);
   gestureStep(f, t);
 }
 // 手指方向 → 畫面上的瞄準點。
-// 透視投影下，手指延長線在畫面上仍是同一條直線，所以方向直接取 2D 指根→指尖；
-// 要延伸多遠，則由手指「看起來縮短多少」反推它朝前的深度，再延伸到對手所在的距離。
-function aimPoint(p, w, weapon) {
-  const W = video.videoWidth || 1280, H = video.videoHeight || 720, focal = Math.max(W, H) * AIM.focal;
+// 透視投影下，手指延長線在畫面上仍是同一條直線，所以方向取 2D 起點→指尖；要延伸多遠，
+// 則由這段長度「看起來縮短多少」反推它朝前的深度，再延伸到對手所在的距離。
+// 穩定方法：手指很短，延伸到遠處會把座標誤差放大好幾倍；「手腕→指尖」長一倍，放大較少，
+// 但方向和手指差一個角度。因此快速動作跟隨手腕線，兩者的差距則慢慢由手指線校正。
+const ray = { t: 0, z: 0, D: 0, ox: 0, oy: 0, weapon: '' };
+function aimPoint(p, w, weapon, t = now()) {
+  const W = video.videoWidth || 1280, H = video.videoHeight || 720, focal = focalPx();
   const roots = weapon === 'pistol' ? [5] : [5, 9, 13, 17];        // 手槍看食指，霰彈槍看四指平均
   const mean = (pts, ids) => ({ x: ids.reduce((a, i) => a + pts[i].x, 0) / ids.length, y: ids.reduce((a, i) => a + pts[i].y, 0) / ids.length });
-  const A = mean(p, roots), B = mean(p, roots.map(i => i + 3));
-  const L = roots.reduce((a, i) => a + d3(w[i], w[i + 1]) + d3(w[i + 1], w[i + 2]) + d3(w[i + 2], w[i + 3]), 0) / roots.length;
+  const tip = mean(p, roots.map(i => i + 3)), avg = fn => roots.reduce((a, i) => a + fn(i), 0) / roots.length;
+  if (settings.aimMode === 'tip') return { x: tip.x, y: tip.y - H * .04 };   // 指尖準星：標記在指尖正上方，完全不延伸
+
+  const fresh = t - ray.t > AIM.memory || ray.weapon !== weapon, dt = t - ray.t;
+  const slow = (key, v, tau) => ray[key] = fresh ? v : ray[key] + (v - ray[key]) * (1 - Math.exp(-dt / tau));
   const all = p.map((_, i) => i), spread = pts => { const c = mean(pts, all); return Math.sqrt(pts.reduce((a, q) => a + dist(q, c) ** 2, 0) / pts.length); };
-  const zA = clamp(focal * spread(w) / (spread(p) || 1), .15, .9);   // 手離鏡頭多遠（公尺）
-  let zB = zA;
-  for (let i = 0; i < 4; i++) {
-    const side = Math.hypot((B.x - W / 2) * zB - (A.x - W / 2) * zA, (B.y - H / 2) * zB - (A.y - H / 2) * zA) / focal;
-    zB = zA + Math.sqrt(Math.max(L * L - side * side, (L * .2) ** 2));
-  }
-  const foe = foeNow(), D = foe ? clamp(focal * .42 / foe.size, 1.2, 8) : AIM.distance;
-  const k = clamp(zB * (D - zA) / (D * (zB - zA)), 1, AIM.maxGain) * settings.aim;
-  return { x: A.x + (B.x - A.x) * k, y: A.y + (B.y - A.y) * k };
+  const zRoot = slow('z', clamp(focal * spread(w) / (spread(p) || 1), .15, .9), 250);   // 手離鏡頭多遠（公尺）
+  const foe = foeNow(), D = slow('D', foe ? clamp(focal * .42 / foe.size, 1.2, 8) : ray.D || AIM.distance, 700);
+  const extend = (A, L, zA) => {
+    let zB = zA;
+    for (let i = 0; i < 4; i++) {
+      const side = Math.hypot((tip.x - W / 2) * zB - (A.x - W / 2) * zA, (tip.y - H / 2) * zB - (A.y - H / 2) * zA) / focal;
+      zB = zA + Math.sqrt(Math.max(L * L - side * side, (L * .2) ** 2));
+    }
+    const k = clamp(zB * (D - zA) / (D * (zB - zA)), 1, AIM.maxGain);
+    return { x: A.x + (tip.x - A.x) * k, y: A.y + (tip.y - A.y) * k };
+  };
+  const finger = extend(mean(p, roots), avg(i => d3(w[i], w[i + 1]) + d3(w[i + 1], w[i + 2]) + d3(w[i + 2], w[i + 3])), zRoot);
+  const wrist = extend(p[0], avg(i => d3(w[0], w[i + 3])), Math.max(.1, zRoot - .05));
+  const lim = H * 1.5, ox = slow('ox', clamp(finger.x - wrist.x, -lim, lim), 600), oy = slow('oy', clamp(finger.y - wrist.y, -lim, lim), 600);
+  ray.t = t; ray.weapon = weapon;
+  return { x: tip.x + (wrist.x + ox - tip.x) * settings.aim, y: tip.y + (wrist.y + oy - tip.y) * settings.aim };
 }
-const aimState = { t: 0, x: 0, y: 0, vx: 0, vy: 0, hist: [] };
+// 每次 AI 辨識後更新「目標位置」；標記本身由 glideAim() 每個畫面更新平滑移過去
+const aimState = { t: 0, x: 0, y: 0, vx: 0, vy: 0, tx: 0, ty: 0, at: 0, hist: [] };
 function updateAim(raw, t) {
   const a = aimState, H = video.videoHeight || 720, dt = (t - a.t) / 1000;
   const v = vision.view, q = v ? { x: clamp(raw.x, v.x0, v.x1), y: clamp(raw.y, v.y0, v.y1) } : raw;   // 指到畫面外時停在邊緣
-  if (dt > AIM.memory / 1000 || dt <= 0) { Object.assign(a, q, { vx: 0, vy: 0 }); a.hist.length = 0; }
+  if (dt > AIM.memory / 1000 || dt <= 0) { Object.assign(a, { fx: q.x, fy: q.y, x: q.x, y: q.y, tx: q.x, ty: q.y, vx: 0, vy: 0, at: t }); a.hist.length = 0; a.hist.push({ t, x: q.x, y: q.y }); }
   else {
     const mix = fc => { const r = 2 * Math.PI * fc * dt; return r / (r + 1); };
-    for (const [c, vc] of [['x', 'vx'], ['y', 'vy']]) {
-      a[vc] += ((q[c] - a[c]) / dt / H - a[vc]) * mix(1);
-      a[c] += (q[c] - a[c]) * mix(AIM.minCutoff + AIM.beta * Math.abs(a[vc]));
-    }
+    a.vx += ((q.x - a.fx) / dt / H - a.vx) * mix(1); a.vy += ((q.y - a.fy) / dt / H - a.vy) * mix(1);
+    const m = mix(AIM.minCutoff / settings.stab + AIM.beta * Math.max(0, Math.hypot(a.vx, a.vy) - AIM.still * settings.stab) * 2);
+    a.fx += (q.x - a.fx) * m; a.fy += (q.y - a.fy) * m;
+    const d = Math.hypot(a.fx - a.tx, a.fy - a.ty), dead = AIM.deadZone * settings.stab * H;
+    if (d > dead) { a.tx += (a.fx - a.tx) * (1 - dead / d); a.ty += (a.fy - a.ty) * (1 - dead / d); }
   }
-  a.t = t; a.hist.push({ t, x: a.x, y: a.y });
+  a.t = t;
+}
+function glideAim(t) {
+  const a = aimState; if (!a.t || t - a.t > AIM.memory || t <= a.at) return;
+  const m = 1 - Math.exp(-(t - a.at) / AIM.glide);
+  a.x += (a.tx - a.x) * m; a.y += (a.ty - a.y) * m; a.at = t;
+  a.hist.push({ t, x: a.x, y: a.y });          // 記錄「看到的」位置，開槍判定才會和畫面一致
   while (t - a.hist[0].t > 900) a.hist.shift();
 }
 const aimNow = () => aimState.t && now() - aimState.t < AIM.memory ? { x: aimState.x, y: aimState.y } : null;
@@ -456,6 +483,8 @@ function fire(source, at = aimNow()) {
   const own = vision.own && t - vision.own.t < 400 ? vision.own.p[game.weapon === 'pistol' ? 8 : 12] : { x: W / 2, y: H * .95 };
   fx.shot = { t, shots, from: { ...own }, weapon: game.weapon, source };
   sound(game.weapon);
+  const missed = shots.filter(q => !q.hit);
+  missed.forEach(q => addHole(q, game.weapon)); if (missed.length) sound('impact');
   if (!part) return;
   fx.hit = t;
   fx.hitText = (part === 'head' ? '爆頭' : '命中') + (game.phase === 'playing' ? ' −' + w.dmg : '');
@@ -489,6 +518,44 @@ function takeHit(damage) {
   game.me = Math.max(0, game.me - damage);
   send({ type: 'HP_UPDATE', hp: game.me, round: game.round });
   if (game.me === 0) { send({ type: 'GAME_OVER', round: game.round }); endRound('lose'); }
+}
+
+/* 彈孔：用陀螺儀把彈孔固定在現實方向上，轉頭後仍留在原處。
+   沒有深度資料，所以無法分辨牆壁或天空，也無法補償走動造成的位移。 */
+const gyro = { hist: [] };
+function askGyro() {          // iOS 必須在點擊當下請求權限
+  try { window.DeviceOrientationEvent?.requestPermission?.().catch(() => {}); } catch {}
+}
+addEventListener('deviceorientation', e => {
+  if (e.alpha === null || e.beta === null || e.gamma === null) return;
+  const [a, b, c] = [e.alpha, e.beta, e.gamma].map(v => v * Math.PI / 180), th = -(screen.orientation?.angle ?? window.orientation ?? 0) * Math.PI / 180;
+  const [ca, sa, cb, sb, cc, sc] = [Math.cos(a), Math.sin(a), Math.cos(b), Math.sin(b), Math.cos(c), Math.sin(c)];
+  // Rz(alpha)·Rx(beta)·Ry(gamma)，再依螢幕方向轉成影像座標
+  const R = [ca * cc - sa * sb * sc, -sa * cb, ca * sc + sa * sb * cc, sa * cc + ca * sb * sc, ca * cb, sa * sc - ca * sb * cc, -cb * sc, sb, cb * cc];
+  const ct = Math.cos(th), st = Math.sin(th), M = [];
+  for (let i = 0; i < 3; i++) M.push(R[i * 3] * ct + R[i * 3 + 1] * st, -R[i * 3] * st + R[i * 3 + 1] * ct, R[i * 3 + 2]);
+  gyro.hist.push({ t: now(), M }); if (gyro.hist.length > 40) gyro.hist.shift();
+});
+function gyroNow() {          // 取「畫面拍攝當下」的方向：影像比感測器慢一點
+  const h = gyro.hist, t = now() - HOLES.videoDelay;
+  if (!h.length || now() - h.at(-1).t > 1000) return null;
+  const j = h.findIndex(q => q.t >= t);
+  if (j < 0) return h.at(-1).M; if (j === 0) return h[0].M;
+  const a = h[j - 1], b = h[j], k = (t - a.t) / (b.t - a.t || 1);
+  return a.M.map((v, i) => v + (b.M[i] - v) * k);
+}
+const holes = [];
+function addHole(q, weapon) {
+  const f = focalPx(), M = gyroNow(), c = [(q.x - (video.videoWidth || 1280) / 2) / f, -(q.y - (video.videoHeight || 720) / 2) / f, -1];
+  holes.push({ x: q.x, y: q.y, t: now(), r: HOLES[weapon] * (.85 + Math.random() * .3), art: Math.floor(Math.random() * 4), turn: Math.random() * 7,
+    dir: M && [0, 1, 2].map(i => M[i * 3] * c[0] + M[i * 3 + 1] * c[1] + M[i * 3 + 2] * c[2]) });
+  if (holes.length > HOLES.max) holes.shift();
+}
+// 彈孔目前在影像上的位置；轉到背後時回傳 null
+function holeAt(h, M) {
+  if (!h.dir || !M) return h;
+  const [x, y, z] = [0, 1, 2].map(i => M[i] * h.dir[0] + M[3 + i] * h.dir[1] + M[6 + i] * h.dir[2]), f = focalPx();
+  return z > -.1 ? null : { x: (video.videoWidth || 1280) / 2 + x / -z * f, y: (video.videoHeight || 720) / 2 - y / -z * f };
 }
 
 /* ───────────────────────── 7. Net (PeerJS) ─────────────────────────
@@ -620,7 +687,7 @@ function press() {
 function maybeStart() { if (game.phase === 'ready' && game.ready && game.foeReady) startRound(game.round + 1); }
 function startRound(round) {
   Object.assign(game, { round, me: MAX_HP, foe: MAX_HP, result: '', lastShot: -1e9 });
-  setPhase('countdown'); sound('switch');
+  holes.length = 0; setPhase('countdown'); sound('switch');
 }
 function endRound(result) {
   if (game.phase === 'over') return;
@@ -653,7 +720,7 @@ function drawEye(x, y, w, h, side, t) {
   const cx = x + w / 2 - side * settings.ipd * w, cy = y + h / 2, u = Math.min(w, h) / 100;
   const VW = video.videoWidth || 1280, VH = video.videoHeight || 720;
   const s = Math.max(w / VW, h / VH) * settings.zoom, ox = cx - VW * s / 2, oy = cy - VH * s / 2;
-  const map = p => ({ x: ox + p.x * s, y: oy + p.y * s });
+  const map = p => ({ x: ox + p.x * s, y: oy + p.y * s }); map.s = s;
   const m = VH * .03;
   vision.view = { x0: Math.max(0, (x - ox) / s) + m, x1: Math.min(VW, (x + w - ox) / s) - m, y0: Math.max(0, (y - oy) / s) + m, y1: Math.min(VH, (y + h - oy) / s) - m, map: { ox, oy, s } };
   ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
@@ -661,6 +728,7 @@ function drawEye(x, y, w, h, side, t) {
   if (video.readyState >= 2) ctx.drawImage(video, ox, oy, VW * s, VH * s);
 
   const foe = foeNow(), own = vision.own;
+  drawHoles(map, s, t, foe, own);
   if (settings.bones) {
     if (foe) {
       bones(foe.p, POSE_LINES, map, '#ffd34d', u);
@@ -672,7 +740,7 @@ function drawEye(x, y, w, h, side, t) {
   }
   if (foe && !['over', 'offline'].includes(game.phase)) hpBar3D(map(foe.top), clamp(foe.size * s * 1.3, u * 22, u * 46), game.foe, u, side);
   drawShot(map, s, u, side, t);
-  if (!['over', 'offline'].includes(game.phase)) { aimMarker(map, u, t, foe, VH); hud(cx, cy, u, t, w, h, side); }
+  if (!['over', 'offline'].includes(game.phase)) { aimMarker(map, u, t, foe, VH, side); hud(cx, cy, u, t, w, h, side); }
   overlay(cx, cy, u, w, h, x, y, t);
   // 受擊紅光
   const hurt = 1 - (t - fx.hurt) / 650;
@@ -711,15 +779,62 @@ function hpBar3D(p, w, hp, u, side) {
 }
 function quad(...a) { ctx.beginPath(); ctx.moveTo(a[0], a[1]); for (let i = 2; i < a.length; i += 2) ctx.lineTo(a[i], a[i + 1]); ctx.fill(); }
 
-// 小型瞄準標記：畫在手指指到的位置；手不在畫面中就不顯示
-function aimMarker(map, u, t, foe, VH) {
+// 預先畫好 4 種彈孔圖樣：剝落的牆面、裂紋、深色孔洞
+const holeArt = Array.from({ length: 4 }, () => {
+  const c = document.createElement('canvas'), n = 160, R = Math.random; c.width = c.height = n;
+  const x = c.getContext('2d'); x.translate(n / 2, n / 2); x.lineJoin = 'round';
+  const blob = (r, rough, fill) => { x.beginPath(); for (let i = 0; i < 18; i++) { const a = i / 18 * Math.PI * 2, k = r * (1 - rough / 2 + R() * rough); x.lineTo(Math.cos(a) * k, Math.sin(a) * k); } x.closePath(); x.fillStyle = fill; x.fill(); };
+  const soot = x.createRadialGradient(0, 0, 14, 0, 0, 62); soot.addColorStop(0, 'rgba(20,16,12,.6)'); soot.addColorStop(1, 'rgba(20,16,12,0)'); x.fillStyle = soot; x.fillRect(-80, -80, n, n);
+  for (let i = 0; i < 7; i++) {                       // 裂紋
+    let a = i / 7 * Math.PI * 2 + R() * .7, d = 26; x.beginPath(); x.moveTo(Math.cos(a) * d, Math.sin(a) * d);
+    const end = 44 + R() * 32; while (d < end) { d += 9; a += (R() - .5) * .35; x.lineTo(Math.cos(a) * d, Math.sin(a) * d); }
+    x.strokeStyle = 'rgba(25,20,16,.75)'; x.lineWidth = 1 + R() * 1.6; x.stroke();
+  }
+  blob(38, .4, '#8d857a'); x.translate(-2, -3); blob(34, .35, '#d3cabd'); x.translate(2, 3); blob(25, .35, '#6b6259'); blob(19, .25, '#0c0a09');
+  x.beginPath(); x.arc(0, 0, 18, .3, 1.9); x.strokeStyle = 'rgba(255,245,230,.35)'; x.lineWidth = 2; x.stroke();
+  return c;
+});
+const LIMBS = [[11,13],[13,15],[12,14],[14,16],[23,25],[25,27],[24,26],[26,28]];
+function onLimb(foe, q) {
+  return !!foe && LIMBS.some(([i, j]) => {
+    const a = foe.p[i], b = foe.p[j], k = clamp(((q.x - a.x) * (b.x - a.x) + (q.y - a.y) * (b.y - a.y)) / (dist(a, b) ** 2 || 1), 0, 1);
+    return dist(q, { x: a.x + k * (b.x - a.x), y: a.y + k * (b.y - a.y) }) < foe.size * (i > 22 ? .24 : .17);
+  });
+}
+function drawHoles(map, s, t, foe, own) {
+  const M = gyroNow(), reach = own ? dist(own.p[0], own.p[9]) * .3 : 0;
+  for (const h of holes) {
+    const q = holeAt(h, M), age = t - h.t; if (!q) continue;
+    if (hitTest(foe, q, 0) || onLimb(foe, q) || (own && own.p.some(k => dist(k, q) < reach))) continue;      // 對手或自己的手在前面時不蓋上去
+    const fade = h.dir && M ? 1 : clamp((3000 - age) / 600, 0, 1); if (!fade) continue;    // 沒有陀螺儀就無法固定位置，3 秒後淡出
+    const p = map(q), r = focalPx() * h.r / HOLES.distance * s * 2.1;
+    ctx.save(); ctx.globalAlpha = fade; ctx.translate(p.x, p.y);
+    ctx.save(); ctx.rotate(h.turn); ctx.drawImage(holeArt[h.art], -r, -r, r * 2, r * 2); ctx.restore();
+    const k = age / 450;
+    if (k < 1) {                                      // 揚塵與碎屑
+      ctx.globalAlpha = (1 - k) * .7; ctx.fillStyle = '#d8d0c4'; ctx.beginPath(); ctx.arc(0, -r * k, r * (.5 + k * 1.3), 0, 7); ctx.fill();
+      ctx.globalAlpha = 1 - k; ctx.fillStyle = '#5d554c';
+      for (let i = 0; i < 6; i++) { const a = h.turn + i * 1.05, d = r * (.6 + k * 2.2); ctx.fillRect(Math.cos(a) * d, Math.sin(a) * d + k * k * r * 2.5, r * .16, r * .16); }
+    }
+    ctx.restore();
+  }
+}
+// 光束＋小型瞄準標記：畫在手指指到的位置；手不在畫面中就不顯示
+function beam(a, b, u, side, on, cone) {
+  a.x -= side * u; const d = dist(a, b); if (d < u * 2) return;
+  const nx = -(b.y - a.y) / d, ny = (b.x - a.x) / d, rgb = on ? '255,60,50' : '255,214,90';
+  const gr = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
+  gr.addColorStop(0, `rgba(${rgb},.95)`); gr.addColorStop(1, `rgba(${rgb},.45)`);
+  const strip = (wa, wb) => quad(a.x + nx * wa, a.y + ny * wa, b.x + nx * wb, b.y + ny * wb, b.x - nx * wb, b.y - ny * wb, a.x - nx * wa, a.y - ny * wa);
+  if (cone) { ctx.fillStyle = `rgba(${rgb},.14)`; strip(u * .8, cone); }     // 霰彈槍：散射範圍
+  ctx.fillStyle = gr; ctx.globalAlpha = .3; strip(u * 1.7, u * 1.1); ctx.globalAlpha = 1; strip(u * .6, u * .3);
+  ctx.fillStyle = 'rgba(255,255,255,.85)'; strip(u * .22, u * .08);
+}
+function aimMarker(map, u, t, foe, VH, side) {
   const w = WEAPONS[game.weapon], aim = aimNow();
   if (aim) {
     const p = map(aim), on = hitTest(foe, aim, w.tolerance * VH), r = u * (w.spread ? 2.6 : 1.8), cd = (t - game.lastShot) / w.cooldown;
-    if (settings.bones && vision.own) {
-      const tip = map(vision.own.p[game.weapon === 'pistol' ? 8 : 12]);
-      ctx.strokeStyle = 'rgba(255,255,255,.45)'; ctx.lineWidth = u * .3; ctx.setLineDash([u, u]); ctx.beginPath(); ctx.moveTo(tip.x, tip.y); ctx.lineTo(p.x, p.y); ctx.stroke(); ctx.setLineDash([]);
-    }
+    if (vision.own) beam(map(vision.own.p[game.weapon === 'pistol' ? 8 : 12]), p, u, side, on, w.spread * VH * map.s);
     for (const [width, color] of [[u * 1.1, 'rgba(0,0,0,.8)'], [u * .5, on ? C.foe : C.ink]]) { ctx.strokeStyle = color; ctx.lineWidth = width; ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 7); ctx.stroke(); }
     ctx.fillStyle = on ? C.foe : C.ink; ctx.beginPath(); ctx.arc(p.x, p.y, u * .55, 0, 7); ctx.fill();
     if (cd < 1) { ctx.strokeStyle = C.hot; ctx.lineWidth = u * .6; ctx.beginPath(); ctx.arc(p.x, p.y, r + u * 1.3, -Math.PI / 2, -Math.PI / 2 + cd * Math.PI * 2); ctx.stroke(); }   // 冷卻
@@ -743,7 +858,7 @@ function drawShot(map, s, u, side, t) {
     ctx.fillStyle = gr; ctx.fillRect(from.x - r, from.y - r, r * 2, r * 2); ctx.globalAlpha = 1;
   }
   const m = 1 - (t - f.t) / 700;
-  if (m > 0) { ctx.globalAlpha = m; for (const q of f.shots) { const p = map(q); ctx.fillStyle = q.hit ? C.foe : '#dfe6ea'; ctx.beginPath(); ctx.arc(p.x, p.y, u * .9, 0, 7); ctx.fill(); } ctx.globalAlpha = 1; }
+  if (m > 0) { ctx.globalAlpha = m; for (const q of f.shots) if (q.hit) { const p = map(q); ctx.fillStyle = C.foe; ctx.beginPath(); ctx.arc(p.x, p.y, u * .9, 0, 7); ctx.fill(); } ctx.globalAlpha = 1; }
 }
 // HUD：VR 模式收在畫面中央約 80% 範圍避開鏡片邊緣；單眼模式貼近四角
 function hud(cx, cy, u, t, w, h, side) {
@@ -814,7 +929,7 @@ function radar(x, y, w, h, u, t, wp, cd) {
   ctx.fillStyle = 'rgba(255,255,255,.16)'; ctx.beginPath(); ctx.moveTo(px, py); ctx.arc(px, py, h * 1.3, -Math.PI / 2 - .55, -Math.PI / 2 + .55); ctx.fill();
   const age = foe ? t - foe.t : 1e9;
   if (age < 3000) {
-    const focal = Math.max(W, H) * .77, a = Math.atan((foe.head.x - W / 2) / focal), d = clamp(focal * .42 / foe.size, .8, 8) / 8 * h * .8;
+    const focal = focalPx(), a = Math.atan((foe.head.x - W / 2) / focal), d = clamp(focal * .42 / foe.size, .8, 8) / 8 * h * .8;
     ctx.globalAlpha = 1 - age / 3000; dot(px + Math.sin(a) * d, py - Math.cos(a) * d, u * 1.5, C.foe); ctx.globalAlpha = 1;
   }
   ctx.fillStyle = '#fff'; ctx.strokeStyle = '#000'; ctx.lineWidth = u * .5;
@@ -883,6 +998,7 @@ function sound(kind) {
   const tone = (a, b, vol, len, type = 'sine', at = t) => { const o = ac.createOscillator(); o.type = type; o.frequency.setValueAtTime(a, at); o.frequency.exponentialRampToValueAtTime(b, at + len); o.connect(env(vol, len, at)); o.start(at); o.stop(at + len); };
   ({ pistol() { noise(3500, .6, .16); tone(320, 60, .5, .12, 'square'); },
      shotgun() { noise(1400, 1, .45); tone(140, 35, .8, .3); },
+     impact() { noise(2600, .22, .12); tone(2400, 700, .07, .16, 'triangle', t + .04); },
      hit() { tone(1300, 900, .3, .09, 'triangle', t + .05); },
      hurt() { tone(170, 50, .8, .3, 'sawtooth'); },
      switch() { tone(500, 850, .15, .08, 'square'); },
@@ -908,7 +1024,7 @@ async function enter(mode) {
   const code = $('room').value.trim();
   if (mode === 'guest' && !/^\d{4}$/.test(code)) { $('err').textContent = '請輸入 4 位數房號。'; return; }
   const my = ++session, alive = () => my === session;
-  unlockAudio(); goFullscreen();     // 兩者都必須在點擊當下呼叫
+  unlockAudio(); askGyro(); goFullscreen();     // 都必須在點擊當下呼叫
   Object.assign(game, { mode, round: 0, cash: 0, cashGain: 0, connected: false, notice: '' });
   $('err').textContent = ''; net.log = []; netLog('開啟鏡頭，請允許使用相機…');
   document.querySelector('.acts').hidden = true; $('wait').hidden = false; $('codeBox').hidden = true;
@@ -938,7 +1054,7 @@ let quiet = 0;
 function wakeBar() { $('bar').classList.remove('quiet'); clearTimeout(quiet); quiet = setTimeout(() => $('bar').classList.add('quiet'), 4000); }
 function syncUI() {
   $('bVR').textContent = settings.vr ? '單眼畫面' : 'VR 雙眼';
-  $('sZoom').value = settings.zoom; $('sIpd').value = settings.ipd; $('sSens').value = settings.sens; $('sAim').value = settings.aim;
+  $('sZoom').value = settings.zoom; $('sIpd').value = settings.ipd; $('sSens').value = settings.sens; $('sAim').value = settings.aim; $('sStab').value = settings.stab; $('sFocal').value = settings.focal; $('sMode').value = settings.aimMode;
   $('sBones').checked = settings.bones; $('sSound').checked = settings.sound;
 }
 $('bHost').onclick = () => enter('host');
@@ -954,8 +1070,9 @@ $('bShare').onclick = async () => {
   try { if (navigator.share) await navigator.share({ title: 'AR 對決', url: u.href }); else { await navigator.clipboard.writeText(u.href); $('bShare').textContent = '已複製連結'; } }
   catch (e) { if (e.name !== 'AbortError') netLog(u.href); }
 };
-for (const [id, key] of [['sZoom', 'zoom'], ['sIpd', 'ipd'], ['sSens', 'sens'], ['sAim', 'aim']]) $(id).oninput = e => { settings[key] = +e.target.value; save(); };
+for (const [id, key] of [['sZoom', 'zoom'], ['sIpd', 'ipd'], ['sSens', 'sens'], ['sAim', 'aim'], ['sStab', 'stab'], ['sFocal', 'focal']]) $(id).oninput = e => { settings[key] = +e.target.value; save(); };
 for (const [id, key] of [['sBones', 'bones'], ['sSound', 'sound']]) $(id).onchange = e => { settings[key] = e.target.checked; save(); };
+$('sMode').onchange = e => { settings.aimMode = e.target.value; aimState.t = ray.t = 0; save(); };
 $('sCam').onchange = async e => { settings.cam = e.target.value; save(); try { await startCamera(); vision.lastTime = -1; } catch (x) { game.notice = x.message; } };
 $('bHurt').onclick = () => { takeHit(game.phase === 'playing' ? 15 : 0); };
 
@@ -981,12 +1098,12 @@ function loop() {
   if (game.phase === 'lobby') return;
   const t = now();
   if (game.phase === 'countdown' && t - game.phaseAt > 3000) setPhase('playing');
-  try { stepVision(t); render(now()); } catch (e) { console.error(e); }
+  try { stepVision(t); glideAim(now()); render(now()); } catch (e) { console.error(e); }
   $('rotate').hidden = !(settings.vr && innerHeight > innerWidth);
 }
 if (/^\d{4}$/.test(params.get('room') || '')) $('room').value = params.get('room');
 syncUI(); loop();
-window.__duel = { game, vision, net, g, settings, fx, handFeatures, gestureStep, fire, aimPoint, updateAim, aimState };   // 主控台除錯用
+window.__duel = { game, vision, net, g, settings, fx, handFeatures, gestureStep, fire, aimPoint, updateAim, glideAim, aimState, ray, holes, holeAt, gyroNow };   // 主控台除錯用
 </script>
 </body>
 </html>
